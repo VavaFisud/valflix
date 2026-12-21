@@ -240,7 +240,8 @@ async function addTorrent(src, errEl) {
     return id;
   } catch (e) { if (errEl) errEl.textContent = e.message; else toast(e.message); }
 }
-const picker = Object.assign(document.createElement('input'), { type: 'file', accept: '.torrent,application/x-bittorrent' });
+const picker = Object.assign(document.createElement('input'), { type: 'file', className: 'file-hidden', accept: '.torrent,application/x-bittorrent', tabIndex: -1 });
+picker.setAttribute('aria-hidden', 'true'); document.body.append(picker);
 picker.addEventListener('change', () => { if (picker.files[0]) addTorrent(picker.files[0], $('.dialog .err')); picker.value = ''; });
 
 // ───────── actions ─────────

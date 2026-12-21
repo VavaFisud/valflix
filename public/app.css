@@ -269,7 +269,8 @@ svg { display: block; fill: currentColor; }
 .vol:hover .vol-pop, .vol:focus-within .vol-pop { display: flex; }
 .vol-pop::after { content: ""; position: absolute; left: 0; right: 0; bottom: -10px; height: 10px; }
 .vol-pop input { writing-mode: vertical-lr; direction: rtl; width: 8px; height: 112px; accent-color: var(--red); cursor: pointer; margin: 0; }
-.pl-panel { position: absolute; right: 24px; bottom: 96px; background: #262626; border-radius: 6px; box-shadow: 0 0 20px rgba(0,0,0,.7); max-height: min(64vh, 620px); overflow: auto; font-size: 16px; }
+/* Au-dessus de la barre du bas, dont le dégradé recouvre sinon le pied du panneau et avale les clics. */
+.pl-panel { position: absolute; z-index: 2; right: 24px; bottom: 96px; background: #262626; border-radius: 6px; box-shadow: 0 0 20px rgba(0,0,0,.7); max-height: min(64vh, 620px); overflow: auto; font-size: 16px; }
 .pp-cols { display: flex; min-width: 520px; }
 .pp-col { flex: 1; padding: 22px 0 14px; min-width: 240px; }
 .pp-col + .pp-col { border-left: 1px solid #404040; }
