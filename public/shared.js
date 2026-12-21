@@ -123,7 +123,8 @@ export function subList(e, idx, info) {
       if (!(fp.episode != null && fp.episode === vp.episode && fp.season === vp.season)) continue;
     }
     const tail = base.toLowerCase().startsWith(stem) && base.length > stem.length ? base.slice(stem.length).replace(/^[.\-_ ]+/, '') || base : base;
-    out.push({ key: 'f/' + f.idx, label: LANGS[tail.toLowerCase()] || tail, source: 'torrent' });
+    // un fichier qui porte le nom exact de la vidéo n'a pas de langue dans son nom : un libellé clair plutôt que le nom du fichier
+    out.push({ key: 'f/' + f.idx, label: LANGS[tail.toLowerCase()] || (base.toLowerCase() === stem ? 'Fournis avec le film' : tail), source: 'torrent' });
   }
   // Pistes intégrées au fichier : la langue d'abord (le titre de la piste est souvent « full » ou « SDH »), numérotées si elles se répètent.
   const seen = {};
