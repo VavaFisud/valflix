@@ -9,6 +9,8 @@ export const SUB_EXT = new Set(['.srt', '.vtt', '.ass', '.ssa']);
 // ───────── noms de fichiers → titres ─────────
 export const JUNK = /\b(2160p|1080p|720p|480p|4k|uhd|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|web|hdtv|hdrip|dvdrip|x264|x265|h\.?264|h\.?265|hevc|avc|aac|ac3|dts|multi|french|truefrench|vostfr|vff|vfq|vf2|subfrench|remux|proper|repack|extended|10bit|hdr|imax)\b/i;
 export function parseName(raw) {
+  // « www.site.org - Titre… » : l'adresse du site en tête ne fait pas partie du titre
+  raw = raw.replace(/^\s*(?:\[[^\]]*\]\s*)?(?:www\.)?[a-z0-9-]+\.(?:org|com|net|io|to|cc|me|tv|lol|mx|lt|se|ws|info)\s*[-–_ ]+\s*/i, '');
   let s = raw.replace(/\.[a-z0-9]{2,4}$/i, m => (VIDEO_EXT.has(m.toLowerCase()) || SUB_EXT.has(m.toLowerCase()) ? '' : m));
   s = s.replace(/[._]/g, ' ').replace(/\[[^\]]*\]|\([^)]*(?:p|bit|x26\d)[^)]*\)/gi, ' ');
   const ep = s.match(/\bS(\d{1,2})[ .-]?E(\d{1,3})\b/i) || s.match(/\b(\d{1,2})x(\d{2,3})\b/);
@@ -17,7 +19,7 @@ export function parseName(raw) {
   let cut = s.length;
   const pack = s.match(/\b(?:S\d{1,2}(?:\s*-\s*S?\d{1,2})?|saisons?\s*\d{1,2}|seasons?\s*\d{1,2}|int[ée]grale|complete(?:\s+series)?)\b/i);
   for (const m of [ep, pack, year && year.index > 0 ? year : null, s.match(JUNK)]) if (m && m.index < cut && m.index > 0) cut = m.index;
-  const title = s.slice(0, cut).replace(/[-–\s]+$/, '').replace(/\s+/g, ' ').trim() || s.trim();
+  const title = s.slice(0, cut).replace(/[-–\s(\[]+$/, '').replace(/\s+/g, ' ').trim() || s.trim();
   let epTitle = '';
   if (ep) {
     const rest = s.slice(ep.index + ep[0].length);
@@ -109,7 +111,7 @@ export async function toVtt(buf, ext) {
 }
 export function subList(e, idx, info) {
   const out = [];
-  for (const s of e.subs?.[idx] || []) out.push({ key: 'u/' + s.id, label: s.label, source: 'import' });
+  for (const s of e.subs?.[idx] || []) out.push({ key: 'u/' + s.id, label: s.label, source: s.web ? 'internet' : 'import' });
   const vid = e.files?.[idx];
   const stem = vid ? stemOf(vid.name).toLowerCase() : '';
   const sidecars = (e.files || []).filter(f => SUB_EXT.has(extOf(f.name)));

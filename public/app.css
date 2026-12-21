@@ -399,3 +399,23 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .sync-link:hover { color: #b3b3b3; }
 .sync-link:disabled { color: #8c8c8c; text-decoration: none; cursor: default; }
 @media (max-width: 760px) { .pp-sync { padding: 12px 18px 14px; } .sync-row > span { flex-basis: 100%; order: 5; } }
+
+/* ───────── recherche sur internet ───────── */
+.page h2.sec { margin: 0 var(--pad) 14px; font-size: 20px; font-weight: 500; color: #e5e5e5; }
+.page .grid + h2.sec { margin-top: 44px; }
+.wr-list { margin: 0 var(--pad); max-width: 1100px; }
+.wr { display: flex; align-items: center; gap: 20px; padding: 14px 4px; border-bottom: 1px solid #333; }
+.wr-main { flex: 1; min-width: 0; }
+.wr-main b { display: block; font-size: 17px; font-weight: 500; }
+.wr-main small { display: block; color: #8c8c8c; font-size: 13px; margin: 2px 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wr-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--grey); }
+.wr-tags .badge.warn { border-color: #e87c03; color: #e87c03; }
+.wr .btn { flex: none; height: 38px; padding: 0 18px; font-size: 14px; }
+.wr-note { color: var(--grey); font-size: 16px; line-height: 1.5; max-width: 620px; padding: 6px 0 20px; }
+.wr-foot { color: #8c8c8c; font-size: 13px; padding: 16px 4px 0; }
+@media (max-width: 599px) { .wr { gap: 12px; } .wr-main b { font-size: 15px; } .wr .btn { padding: 0 12px; } }
+/* ───────── lecteur : sous-titres cherchés sur internet ───────── */
+.pp-find { display: flex; align-items: center; gap: 10px; flex-basis: 100%; }
+.pp-find select { height: 36px; padding: 0 10px; border-radius: 4px; border: 1px solid #5a5a5a; background: #2b2b2b; color: #fff; font: inherit; font-size: 14px; }
+.pp-find .btn { white-space: nowrap; }
+@media (max-width: 760px) { .pp-find .btn { flex: 1; padding: 0 10px; font-size: 13px; } }

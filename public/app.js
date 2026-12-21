@@ -8,6 +8,47 @@ let sig = '', detail = null, lastView = '#/', loaded = false;
 
 const place = () => store.lib?.place || 'cet ordinateur';
 
+// ───────── recherche de torrents sur internet ─────────
+const canFind = () => !WEB && store.lib.canAdd !== false;
+const isLink = v => /^magnet:\?/i.test(v) || /^[0-9a-f]{40}$/i.test(v);
+const web = { q: '', state: 'idle', results: [], source: '', err: '' };
+let webTimer = 0, webSeq = 0;
+function webHTML() {
+  if (web.state === 'wait') return '<div class="wr-note">Recherche sur internet…</div>';
+  if (web.state === 'err') return `<div class="wr-note">${esc(web.err)}</div>`;
+  if (web.state !== 'done') return '';
+  if (!web.results.length) return `<div class="wr-note">Aucun torrent trouvé pour « ${esc(web.q)} ». Essaie le titre d'origine (souvent en anglais), avec l'année : « Elysium 2013 ».</div>`;
+  return web.results.map(r => {
+    const ep = r.season != null && r.episode != null ? ` · S${r.season}:E${r.episode}` : r.season != null ? ` · Saison ${r.season}` : '';
+    const btn = r.have ? `<button class="btn ghost" data-info="${r.hash}">Déjà ajouté</button>` : !r.fits ? '<button class="btn ghost" disabled>Trop gros</button>' : `<button class="btn red" data-web="${r.hash}">Ajouter</button>`;
+    return `<div class="wr"><div class="wr-main"><b>${esc(r.title)}${r.year ? ` (${r.year})` : ''}${ep}</b><small>${esc(r.name)}</small>
+      <div class="wr-tags">${r.tags.map(t => `<span class="badge${t === 'Filmé en salle' ? ' warn' : ''}">${esc(t)}</span>`).join('')}<span>${fmtSize(r.size)}</span><span>${r.seeders} source${r.seeders > 1 ? 's' : ''}</span>${r.fits || r.have ? '' : `<span>pas assez de place libre sur ${esc(place())}</span>`}</div></div>${btn}</div>`;
+  }).join('') + `<div class="wr-foot">Résultats de ${esc(web.source)}, les plus partagés d'abord. Plus un torrent a de sources, plus il démarre vite.</div>`;
+}
+const paintWeb = () => { const el = $('#web-results'); if (el) el.innerHTML = webHTML(); };
+function webSearch(q, now) {
+  q = q.trim();
+  if (!canFind() || q.length < 2 || isLink(q)) { clearTimeout(webTimer); webSeq++; Object.assign(web, { q: '', state: 'idle', results: [] }); return paintWeb(); }
+  if (q === web.q && !(now && web.state === 'err')) { if (now && web.state === 'wait') { clearTimeout(webTimer); runWeb(); } return; }
+  Object.assign(web, { q, state: 'wait', results: [] }); paintWeb();
+  clearTimeout(webTimer); webSeq++;
+  if (now) runWeb(); else webTimer = setTimeout(runWeb, 700);
+}
+async function runWeb() {
+  const seq = ++webSeq, q = web.q;
+  try { const r = await call('GET', '/api/search?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { state: 'done', results: r.results, source: r.source }); }
+  catch (e) { if (seq !== webSeq) return; Object.assign(web, { state: 'err', err: e.message }); }
+  paintWeb();
+}
+function searchPage(titles, raw) {
+  const words = raw.toLowerCase().split(/\s+/).filter(Boolean), mine = titles.filter(t => { const hay = `${t.name} ${t.rawName} ${t.year || ''}`.toLowerCase(); return words.every(w => hay.includes(w)); });
+  if (!canFind()) return gridPage('Recherche', mine, `Aucun résultat pour « ${esc(raw)} » dans ta bibliothèque.`, `Titres associés à : ${raw}`);
+  return `<div class="page"><h1>Recherche</h1><div class="sub">${esc(`Résultats pour : ${raw}`)}</div>
+    ${mine.length ? `<h2 class="sec">Dans ta bibliothèque</h2><div class="grid">${mine.map(card).join('')}</div>` : ''}
+    <h2 class="sec">À ajouter depuis internet</h2><div class="wr-list" id="web-results">${webHTML()}</div></div>`;
+}
+function goSearch(q) { closeDialog(); sInput.value = q; $('#search').classList.add('open'); location.hash = '#/search/' + encodeURIComponent(q); webSearch(q, true); }
+
 // ───────── état d'un titre, en mots ─────────
 function status(t) {
   if (!t.ready) return t.paused ? 'En pause' : WEB ? 'Recherche d\'une source compatible navigateur…' : 'Recherche du torrent…';
@@ -58,8 +99,8 @@ function billboard(t) {
 }
 const emptyBoard = () => `<section class="billboard empty"><div class="empty-in">
   <div class="treatment">Ta séance commence ici</div>
-  <p>${WEB ? 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre dans ce navigateur pendant que le fichier arrive.' : 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre pendant que le fichier se télécharge sur ' + place() + '.'}</p>
-  <form class="magnet-form" data-form="magnet"><input class="field" name="magnet" placeholder="magnet:?xt=urn:btih:…" autocomplete="off" aria-label="Lien magnet"><button class="pill red">Ajouter</button></form>
+  <p>${WEB ? 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre dans ce navigateur pendant que le fichier arrive.' : 'Écris le nom d\'un film ou d\'une série, ou colle un lien magnet : la lecture démarre pendant que le fichier se télécharge sur ' + place() + '.'}</p>
+  <form class="magnet-form" data-form="magnet"><input class="field" name="magnet" placeholder="${WEB ? 'magnet:?xt=urn:btih:…' : 'Nom d\'un film, ou lien magnet'}" autocomplete="off" aria-label="${WEB ? 'Lien magnet' : 'Nom d\'un film ou lien magnet'}"><button class="pill red">${WEB ? 'Ajouter' : 'Chercher'}</button></form>
   <div class="empty-links"><button data-act="pick">Choisir un fichier .torrent</button><button data-act="sintel">Essayer avec « Sintel », un film libre de droits</button></div>
   ${WEB ? '<p class="web-note">Version site web : tout tourne dans cet onglet, sans serveur. Un navigateur ne peut joindre que les sources WebTorrent ; un torrent classique qui n\'en a aucune ne démarrera pas ici.</p>' : ''}
 </div></section>`;
@@ -102,8 +143,7 @@ function render() {
   else if (r.name === 'liste') app.innerHTML = gridPage('Ma liste', titles.filter(t => t.myList), 'Ta liste est vide. Ajoute un titre avec le bouton + de sa fiche.');
   else if (r.name === 'telechargements') app.innerHTML = downloads(titles);
   else if (r.name === 'search') {
-    const q = r.a.toLowerCase();
-    app.innerHTML = gridPage('Recherche', titles.filter(t => (t.name + ' ' + t.rawName).toLowerCase().includes(q)), `Aucun résultat pour « ${esc(r.a)} » dans ta bibliothèque.`, `Titres associés à : ${r.a}`);
+    app.innerHTML = searchPage(titles, r.a); webSearch(r.a);
   } else app.innerHTML = loaded ? home(titles) : '';
   $$('.track', app).forEach(syncArrows);
 }
@@ -221,9 +261,9 @@ function dialog(html) { hideHover(); detail = null; modalRoot.innerHTML = `<div 
 function closeDialog(keepDetail) { if ($('.overlay[data-dialog]', modalRoot)) { modalRoot.innerHTML = ''; if (!keepDetail) document.body.classList.remove('locked'); } }
 function openAdd() {
   dialog(`<button class="dm-close" data-close aria-label="Fermer">${I.close}</button><h2>Ajouter un torrent</h2><p>${WEB ? 'La lecture démarre dès les premières minutes reçues. Tout se passe dans cet onglet : garde-le ouvert.' : 'La lecture démarre dès les premières minutes reçues. Le fichier complet reste sur ' + place() + '.'}</p>
-    <form data-form="magnet"><label for="mg">Lien magnet</label><input class="field" id="mg" name="magnet" placeholder="magnet:?xt=urn:btih:…" autocomplete="off">
+    <form data-form="magnet"><label for="mg">${canFind() ? 'Nom d\'un film ou d\'une série, ou lien magnet' : 'Lien magnet'}</label><input class="field" id="mg" name="magnet" placeholder="${canFind() ? 'Elysium 2013, ou magnet:?xt=urn:btih:…' : 'magnet:?xt=urn:btih:…'}" autocomplete="off">
     <button type="button" class="drop" data-act="pick">Ou choisis un fichier .torrent (tu peux aussi le déposer n'importe où sur la page)</button>
-    <div class="err" role="alert"></div><div class="row-end"><button type="button" class="btn ghost" data-close>Annuler</button><button class="btn red">Ajouter</button></div></form>`);
+    <div class="err" role="alert"></div><div class="row-end"><button type="button" class="btn ghost" data-close>Annuler</button><button class="btn red">${canFind() ? 'Chercher ou ajouter' : 'Ajouter'}</button></div></form>`);
 }
 function openSettings() {
   dialog(`<button class="dm-close" data-close aria-label="Fermer">${I.close}</button><h2>Paramètres</h2><p>Affiches, résumés et genres viennent de TMDB (gratuit). Sans clé, VALFLIX utilise une image tirée de la vidéo.</p>
@@ -257,7 +297,7 @@ function play(id, idx) {
 }
 document.addEventListener('click', async e => {
   if (isPlayerOpen()) return;
-  const el = e.target.closest('[data-play],[data-info],[data-mylist],[data-toggle],[data-del],[data-del-ok],[data-close],[data-act],.card,.arrow,.overlay');
+  const el = e.target.closest('[data-play],[data-info],[data-mylist],[data-toggle],[data-del],[data-del-ok],[data-close],[data-act],[data-web],.card,.arrow,.overlay');
   if (!$('.profile').contains(e.target)) { $('.profile').classList.remove('open'); $('.profile .menu').hidden = true; }
   if (!el) return;
   const d = el.dataset;
@@ -266,6 +306,12 @@ document.addEventListener('click', async e => {
   if (el.matches('.arrow')) { const tr = $('.track', el.parentElement); return tr.scrollBy({ left: (el.classList.contains('l') ? -1 : 1) * (tr.clientWidth - 2 * parseFloat(getComputedStyle(tr).paddingLeft) + 8), behavior: 'smooth' }); }
   if ('close' in d) { closeDetail(); return closeDialog(); }
   if (d.play) return play(d.play, d.idx);
+  if (d.web) {
+    const r = web.results.find(x => x.hash === d.web); if (!r) return;
+    el.disabled = true; el.textContent = 'Ajout…';
+    if (await addTorrent(r.magnet)) { r.have = true; sInput.value = ''; $('#search').classList.remove('open'); } else paintWeb();
+    return;
+  }
   if (d.info) return openDetail(d.info);
   if (d.del) return confirmDelete(d.del);
   if (d.delOk) { try { await call('DELETE', '/api/torrents/' + d.delOk); toast('Titre supprimé.'); } catch (err) { toast(err.message); } closeDialog(); return refresh(true); }
@@ -283,7 +329,8 @@ document.addEventListener('submit', async e => {
   const err = $('.err', form), btn = $('button:not([type=button])', form);
   if (form.dataset.form === 'magnet') {
     const v = form.magnet.value.trim();
-    if (!v) { if (err) err.textContent = 'Colle d\'abord un lien magnet.'; else toast('Colle d\'abord un lien magnet.'); return form.magnet.focus(); }
+    if (!v) { const m = canFind() ? 'Écris le nom d\'un film ou colle un lien magnet.' : 'Colle d\'abord un lien magnet.'; if (err) err.textContent = m; else toast(m); return form.magnet.focus(); }
+    if (canFind() && !isLink(v)) return goSearch(v);
     btn.disabled = true; await addTorrent(v, err); btn.disabled = false;
   } else if (form.dataset.form === 'settings') {
     try { await call('POST', '/api/config', { tmdbKey: form.tmdbKey.value }); closeDialog(); toast('Paramètres enregistrés.'); refresh(true); } catch (x) { err.textContent = x.message; }
@@ -324,7 +371,7 @@ function closeSearch() { $('#search').classList.remove('open'); sInput.value = '
 $('#search-btn').addEventListener('click', () => { const s = $('#search'); if (s.classList.contains('open') && !sInput.value) return closeSearch(); s.classList.add('open'); sInput.focus(); });
 sInput.addEventListener('input', () => { const q = sInput.value.trim(); if (q) history.replaceState(null, '', '#/search/' + encodeURIComponent(q)); else history.replaceState(null, '', lastView.startsWith('#/search') ? '#/' : lastView); onRoute(); });
 sInput.addEventListener('blur', () => { if (!sInput.value) $('#search').classList.remove('open'); });
-$('#search').addEventListener('submit', e => e.preventDefault());
+$('#search').addEventListener('submit', e => { e.preventDefault(); webSearch(sInput.value, true); });
 $('.profile-btn').addEventListener('click', () => { const p = $('.profile'); const open = p.classList.toggle('open'); $('.menu', p).hidden = !open; });
 
 // ───────── navigation ─────────
@@ -345,5 +392,6 @@ addEventListener('hashchange', onRoute);
 setInterval(() => { if (!document.hidden) refresh(); }, 2500);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 await refresh(true);
+if (canFind()) { sInput.placeholder = 'Chercher un film, une série'; sInput.setAttribute('aria-label', 'Chercher dans ta bibliothèque et sur internet'); }
 onRoute();
 initProfiles({ refresh, dialog, closeDialog });

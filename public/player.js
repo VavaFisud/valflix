@@ -80,6 +80,20 @@ function shiftAudio(by) {
   clearTimeout(s.adTimer);
   s.adTimer = setTimeout(() => { if (S !== s || !s.info) return; s.retries = 0; pickMode(); start(s.lastT, !V().paused); }, 700);
 }
+const FIND_LANGS = [['fr', 'Français'], ['en', 'Anglais'], ['es', 'Espagnol'], ['it', 'Italien'], ['de', 'Allemand'], ['pt', 'Portugais'], ['ar', 'Arabe']];
+const findLang = () => { const l = localStorage.getItem('vf-sublang'); return FIND_LANGS.some(x => x[0] === l) ? l : 'fr'; };
+async function findSub() {
+  const s = S; if (!s?.info || s.finding) return;
+  s.finding = true; if (s.panel === 'subs') panel('subs', true);
+  try {
+    const r = await call('GET', `/api/subfind/${s.id}/${s.idx}?lang=${findLang()}&a=${s.audio}`);
+    if (S !== s) return;
+    s.info.subs.unshift({ key: r.key, label: r.label, source: 'internet' });
+    await setSub(r.key, r.label);
+    toast(r.checked ? 'Sous-titres trouvés et calés sur les dialogues.' : 'Sous-titres trouvés, calage non vérifié. S\'ils sont décalés : « Caler automatiquement », ou cherche une autre version.');
+  } catch (e) { if (S === s) toast(e.message); }
+  finally { if (S === s) { s.finding = false; if (s.panel === 'subs') panel('subs', true); } }
+}
 async function autoSync() {
   const s = S; if (!s.subKey || s.syncing) return;
   s.syncing = true; if (s.panel === 'subs') panel('subs', true);
@@ -296,7 +310,7 @@ function panel(name, keep) {
     const audio = s.info.audio.length ? s.info.audio : [{ n: 0, label: 'Piste d\'origine' }], can = !!store.lib.ffmpeg && !WEB;
     el.innerHTML = `<div class="pp-cols"><div class="pp-col"><h4>Audio</h4>${audio.map(a => `<button class="pp-item${a.n === s.audio ? ' sel' : ''}" data-audio="${a.n}">${esc(a.label)}</button>`).join('')}</div>
       <div class="pp-col"><h4>Sous-titres</h4><button class="pp-item${!s.subKey ? ' sel' : ''}" data-sub="">Désactivés</button>${s.info.subs.map(x => `<button class="pp-item${x.key === s.subKey ? ' sel' : ''}" data-sub="${esc(x.key)}" data-label="${esc(x.label)}">${esc(x.label)}<small>${esc(x.source)}</small></button>`).join('')}</div></div>
-      <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span></div>
+      <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span>${WEB ? '' : `<div class="pp-find"><select data-findlang aria-label="Langue des sous-titres à chercher"${s.finding ? ' disabled' : ''}>${FIND_LANGS.map(([c, n]) => `<option value="${c}"${c === findLang() ? ' selected' : ''}>${n}</option>`).join('')}</select><button class="btn red" data-a="findsub"${s.finding ? ' disabled' : ''}>${s.finding ? 'Recherche en cours…' : s.info.subs.some(x => x.source === 'internet') ? 'Chercher une autre version' : 'Chercher sur internet'}</button></div>`}</div>
       <div class="pp-sync"><h4>Synchronisation</h4>
         <div class="sync-row"><b>Son</b><div class="sync"><button data-ad="-50" aria-label="Avancer le son de 50 millisecondes"${can ? '' : ' disabled'}>−</button><output>${fmtAd(s.ad)}</output><button data-ad="50" aria-label="Retarder le son de 50 millisecondes"${can ? '' : ' disabled'}>+</button></div><span>${can ? 'Le son arrive avant l\'image : appuie sur +. Après l\'image : sur −.' : 'Réglage du son : seulement dans la version serveur.'}</span>${s.ad ? '<button class="sync-link" data-ad="0">Remettre à zéro</button>' : ''}</div>
         <div class="sync-row"><b>Sous-titres</b><div class="sync"><button data-shift="-0.1" aria-label="Avancer les sous-titres d'un dixième de seconde"${s.subKey ? '' : ' disabled'}>−</button><output>${fmtShift(s.subShift)}</output><button data-shift="0.1" aria-label="Retarder les sous-titres d'un dixième de seconde"${s.subKey ? '' : ' disabled'}>+</button></div><span>${s.subKey ? 'Le texte arrive avant la voix : appuie sur +. Maj + clic : une seconde.' : 'Choisis des sous-titres pour les régler.'}</span>${s.subKey && can ? `<button class="sync-link" data-a="autosync"${s.syncing ? ' disabled' : ''}>${s.syncing ? 'Analyse des dialogues…' : 'Caler automatiquement'}</button>` : ''}${s.subKey && (s.subShift || s.subScale !== 1) ? '<button class="sync-link" data-shift="0">Remettre à zéro</button>' : ''}</div>
@@ -382,10 +396,12 @@ function bindRoot() {
       case 'full': return toggleFull();
       case 'retry': s.retries = 0; s.h264 = false; if (!s.info) return openPlayer(s.id, s.idx, { onClose: s.onClose, onNav: s.onNav }); return start(s.lastT);
       case 'autosync': return autoSync();
+      case 'findsub': return findSub();
       case 'subs': case 'speed': case 'eps': case 'quality': return s.info && panel(d.a);
     }
   });
   root.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-import]')) { e.preventDefault(); e.stopPropagation(); subPicker.click(); } });
+  root.addEventListener('change', e => { if (e.target.matches('[data-findlang]')) localStorage.setItem('vf-sublang', e.target.value); });
   root.addEventListener('dblclick', e => { if (S && e.target.matches('video, .pl-ui, .pl-top, .pl-subs')) toggleFull(); });
 }
 function bindTimeline() {

@@ -47,9 +47,17 @@ La version site web (sans serveur) n'a pas de profils : tout y reste dans le nav
 
 Supprimer un titre dans l'appli efface aussi ses fichiers.
 
+## Chercher un film ou une série
+
+Version serveur seulement. Écris un titre dans la loupe en haut, dans la fenêtre « Ajouter un torrent » ou sur l'accueil vide : VALFLIX montre ce qu'il y a déjà dans ta bibliothèque, puis les torrents trouvés sur internet (index public The Pirate Bay ; Torrents-CSV prend le relais s'il ne répond pas), les plus partagés d'abord, avec la taille, la qualité et la langue lues dans le nom. « Ajouter » lance le téléchargement. Un torrent trop gros pour la place libre est grisé. Le titre d'origine avec l'année donne les meilleurs résultats : « Elysium 2013 ». Seuls les profils autorisés à ajouter des titres voient cette recherche.
+
+Tu es responsable de ce que tu télécharges : ne prends que des œuvres libres de droits ou que tu as le droit de copier.
+
 ## Sous-titres
 
 Dans le lecteur, bouton sous-titres : pistes du torrent, pistes intégrées au fichier, ou import d'un fichier .srt, .vtt ou .ass (on peut aussi le glisser sur la vidéo).
+
+Version serveur : dans le lecteur, panneau des sous-titres, choisis une langue puis « Chercher sur internet ». VALFLIX récupère sur OpenSubtitles les sous-titres les plus proches de ta copie du film, garde ceux qui tombent le mieux sur les dialogues et les enregistre déjà calés. « Chercher une autre version » essaie les suivants. Si le film n'est pas encore assez téléchargé pour être écouté, les sous-titres sont ajoutés sans vérification : « Caler automatiquement » les corrige ensuite.
 
 ## Synchronisation du son et des sous-titres
 
