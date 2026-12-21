@@ -5,6 +5,8 @@ const app = $('#app'), hc = $('#hovercard'), modalRoot = $('#modal-root');
 const SINTEL = 'magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent';
 let sig = '', detail = null, lastView = '#/', loaded = false;
 
+const place = () => store.lib?.place || 'cet ordinateur';
+
 // ───────── état d'un titre, en mots ─────────
 function status(t) {
   if (!t.ready) return t.paused ? 'En pause' : WEB ? 'Recherche d\'une source compatible navigateur…' : 'Recherche du torrent…';
@@ -55,7 +57,7 @@ function billboard(t) {
 }
 const emptyBoard = () => `<section class="billboard empty"><div class="empty-in">
   <div class="treatment">Ta séance commence ici</div>
-  <p>${WEB ? 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre dans ce navigateur pendant que le fichier arrive.' : 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre pendant que le fichier se télécharge sur cet ordinateur.'}</p>
+  <p>${WEB ? 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre dans ce navigateur pendant que le fichier arrive.' : 'Colle un lien magnet ou dépose un fichier .torrent : la lecture démarre pendant que le fichier se télécharge sur ' + place() + '.'}</p>
   <form class="magnet-form" data-form="magnet"><input class="field" name="magnet" placeholder="magnet:?xt=urn:btih:…" autocomplete="off" aria-label="Lien magnet"><button class="pill red">Ajouter</button></form>
   <div class="empty-links"><button data-act="pick">Choisir un fichier .torrent</button><button data-act="sintel">Essayer avec « Sintel », un film libre de droits</button></div>
   ${WEB ? '<p class="web-note">Version site web : tout tourne dans cet onglet, sans serveur. Un navigateur ne peut joindre que les sources WebTorrent ; un torrent classique qui n\'en a aucune ne démarrera pas ici.</p>' : ''}
@@ -83,7 +85,7 @@ function downloads(titles) {
     return `<div class="dl" data-row="${t.id}"><img src="${esc(cover(t, f))}" alt="" data-info="${t.id}"><div class="dl-main"><b>${esc(t.name)}</b><small><span data-live="${t.id}">${esc(status(t))}</span>${t.size ? ' · ' + fmtSize(t.size) : ''}</small><div class="dl-bar${t.done ? ' done' : ''}"><i data-live-bar="${t.id}" style="width:${pct(t.progress)}%"></i></div></div>
       <div class="dl-actions"><button class="rb primary" data-play="${t.id}" data-tip="Lecture" aria-label="Lecture" ${f ? '' : 'disabled'}>${I.play}</button>${t.done ? '' : `<button class="rb" data-toggle="${t.id}" data-tip="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}" aria-label="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}">${t.paused ? I.download : I.pause}</button>`}<button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button></div></div>`;
   }).join('');
-  return `<div class="page"><h1>Téléchargements</h1>${titles.length ? `<div class="dl-list">${rows}</div>` : '<div class="nothing">Aucun torrent pour l\'instant. <button data-act="add">Ajouter un torrent</button></div>'}</div>`;
+  return `<div class="page"><h1>Téléchargements</h1>${store.lib.free != null ? `<div class="sub">${fmtSize(store.lib.free)} libres sur ${esc(place())}</div>` : ''}${titles.length ? `<div class="dl-list">${rows}</div>` : '<div class="nothing">Aucun torrent pour l\'instant. <button data-act="add">Ajouter un torrent</button></div>'}</div>`;
 }
 
 // ───────── rendu ─────────
@@ -113,6 +115,8 @@ function live() {
 }
 async function refresh(force) {
   try { store.lib = await call('GET', '/api/library'); } catch { return; }
+  const nt = store.lib.notice;
+  if (nt && sessionStorage.getItem('vf-notice') !== String(nt.at)) { sessionStorage.setItem('vf-notice', nt.at); toast(nt.text); }
   loaded = true;
   const s = signature();
   if (s !== sig || force) {
@@ -212,7 +216,7 @@ function closeDetail() { detail = null; modalRoot.innerHTML = ''; document.body.
 function dialog(html) { hideHover(); detail = null; modalRoot.innerHTML = `<div class="overlay" data-dialog><div class="dialog" role="dialog" aria-modal="true">${html}</div></div>`; document.body.classList.add('locked'); $('input, button.red', modalRoot)?.focus(); }
 function closeDialog(keepDetail) { if ($('.overlay[data-dialog]', modalRoot)) { modalRoot.innerHTML = ''; if (!keepDetail) document.body.classList.remove('locked'); } }
 function openAdd() {
-  dialog(`<button class="dm-close" data-close aria-label="Fermer">${I.close}</button><h2>Ajouter un torrent</h2><p>${WEB ? 'La lecture démarre dès les premières minutes reçues. Tout se passe dans cet onglet : garde-le ouvert.' : 'La lecture démarre dès les premières minutes reçues. Le fichier complet reste sur cet ordinateur.'}</p>
+  dialog(`<button class="dm-close" data-close aria-label="Fermer">${I.close}</button><h2>Ajouter un torrent</h2><p>${WEB ? 'La lecture démarre dès les premières minutes reçues. Tout se passe dans cet onglet : garde-le ouvert.' : 'La lecture démarre dès les premières minutes reçues. Le fichier complet reste sur ' + place() + '.'}</p>
     <form data-form="magnet"><label for="mg">Lien magnet</label><input class="field" id="mg" name="magnet" placeholder="magnet:?xt=urn:btih:…" autocomplete="off">
     <button type="button" class="drop" data-act="pick">Ou choisis un fichier .torrent (tu peux aussi le déposer n'importe où sur la page)</button>
     <div class="err" role="alert"></div><div class="row-end"><button type="button" class="btn ghost" data-close>Annuler</button><button class="btn red">Ajouter</button></div></form>`);
@@ -225,7 +229,7 @@ function openSettings() {
 }
 function confirmDelete(id) {
   const t = titleOf(id); if (!t) return;
-  dialog(`<h2>Supprimer « ${esc(t.name)} » ?</h2><p>Le titre quitte ta bibliothèque et ses fichiers sont effacés de ${WEB ? 'ce navigateur' : 'cet ordinateur'}. Ta progression de lecture est perdue aussi.</p><div class="row-end"><button class="btn ghost" data-close>Annuler</button><button class="btn red" data-del-ok="${id}">Supprimer</button></div>`);
+  dialog(`<h2>Supprimer « ${esc(t.name)} » ?</h2><p>Le titre quitte ta bibliothèque et ses fichiers sont effacés de ${WEB ? 'ce navigateur' : place()}. Ta progression de lecture est perdue aussi.</p><div class="row-end"><button class="btn ghost" data-close>Annuler</button><button class="btn red" data-del-ok="${id}">Supprimer</button></div>`);
 }
 async function addTorrent(src, errEl) {
   try {

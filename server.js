@@ -20,6 +20,10 @@ const PUBLIC = path.join(ROOT, 'public');
 const PORT = +process.env.PORT || 8765;
 const HOST = process.env.HOST || '127.0.0.1';
 const SELF = `http://127.0.0.1:${PORT}`;
+// Réglages pour une installation sur un serveur (tous facultatifs).
+const PLACE = process.env.VALFLIX_PLACE || '';                       // « ton serveur » : mot affiché à la place de « cet ordinateur »
+const MIN_FREE = (+process.env.VALFLIX_MIN_FREE_GB || 3) * 1e9;       // place à toujours garder libre sur le disque
+const UP_LIMIT = +process.env.VALFLIX_UPLOAD_KBPS || 0;               // plafond d'envoi vers les autres, en ko/s (0 = sans plafond)
 for (const d of [DL, TOR, SUBS, THUMBS]) fs.mkdirSync(d, { recursive: true });
 
 // ffmpeg : on ajoute les dossiers habituels au PATH (lancement hors terminal).
@@ -45,8 +49,11 @@ function save() {
 
 // ───────────────────────── noms de fichiers → titres ─────────────────────────
 // ───────────────────────── moteur torrent ─────────────────────────
-const client = new WebTorrent();
+const client = new WebTorrent(UP_LIMIT > 0 ? { uploadLimit: UP_LIMIT * 1000 } : {});
 client.on('error', e => console.error('[torrent]', e.message));
+const freeBytes = async () => { try { const s = await fsp.statfs(DL); return s.bavail * s.bsize; } catch { return Infinity; } };
+let notice = null; // message à montrer une fois dans l'interface
+const say = text => { notice = { at: Date.now(), text }; };
 const active = new Map(); // id → torrent
 
 function torrentSource(id) {
@@ -61,6 +68,12 @@ function wire(t, id) {
     e.files = t.files.map((f, idx) => ({ idx, name: f.name, path: f.path, length: f.length }));
     if (t.torrentFile) fsp.writeFile(path.join(TOR, id + '.torrent'), t.torrentFile).catch(() => {});
     save(); fetchMeta(id).catch(() => {});
+    // Pas assez de place pour ce qu'il reste à recevoir : on retire le titre plutôt que de remplir le disque.
+    freeBytes().then(free => {
+      if (free - t.length * (1 - t.progress) >= MIN_FREE || !lib.titles[id]) return;
+      say(`« ${parseName(t.name).title} » est trop gros pour la place libre (${(t.length / 1e9).toFixed(1)} Go à recevoir, ${(free / 1e9).toFixed(0)} Go libres). Supprime un titre puis réessaie.`);
+      removeTitle(id).catch(() => {});
+    });
   });
   t.on('done', () => { const e = lib.titles[id]; if (e) { e.done = true; e.progress = 1; save(); } });
   t.on('error', e => { console.error('[torrent]', id.slice(0, 8), e.message); if (active.get(id) === t) active.delete(id); });
@@ -254,7 +267,7 @@ async function serveVideo(req, res, id, idx, q) {
   const vf = `scale='min(${W},iw)':-2,format=yuv420p`;
   const vArgs = copy ? ['-c:v', 'copy', ...(info.video.codec === 'hevc' ? ['-tag:v', 'hvc1'] : [])]
     : HW_H264 ? ['-c:v', 'h264_videotoolbox', '-b:v', rate, '-vf', vf, '-g', '48']
-      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-maxrate', rate, '-bufsize', rate, '-vf', vf, '-g', '48'];
+      : ['-c:v', 'libx264', '-preset', os.cpus().length <= 2 ? 'superfast' : 'veryfast', '-crf', String(crf), '-maxrate', rate, '-bufsize', rate, '-vf', vf, '-g', '48'];
   const args = ['-hide_banner', '-loglevel', 'error', ...(t > 0 ? ['-ss', String(t)] : []), '-i', streamUrl(id, idx), '-map', '0:v:0', '-map', `0:a:${a}?`, ...vArgs, '-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-sn', '-dn', '-map_chapters', '-1', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
   const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let sent = false, err = '';
@@ -275,10 +288,12 @@ async function api(req, res, url) {
   if (a === 'library' && M === 'GET') {
     const titles = Object.values(lib.titles).map(summary).sort((x, y) => y.addedAt - x.addedAt);
     for (const t of titles) if (t.ready && !t.paused && t.files[0] && !t.files[0].thumb) wantThumb(t.id, t.files[0].idx);
-    return json(res, { titles, ffmpeg: HAS_FFMPEG, tmdb: !!lib.config.tmdbKey });
+    const free = await freeBytes();
+    return json(res, { titles, ffmpeg: HAS_FFMPEG, tmdb: !!lib.config.tmdbKey, place: PLACE, free: isFinite(free) ? free : null, notice: notice && Date.now() - notice.at < 90000 ? notice : null });
   }
   if (a === 'torrents' && M === 'POST' && !id) {
     const ct = req.headers['content-type'] || '';
+    if (await freeBytes() < MIN_FREE) return json(res, { error: 'Le disque est presque plein. Supprime un titre avant d\'en ajouter un autre.' }, 507);
     let src;
     if (ct.includes('json')) {
       src = String(JSON.parse((await body(req, 1 << 20)).toString()).magnet || '').trim();
@@ -396,8 +411,8 @@ const server = http.createServer(async (req, res) => {
     // Hors de cet ordinateur (tunnel, autre appareil du réseau) : il faut le lien privé, gardé ensuite dans un cookie.
     if (!isLocal(req)) {
       const k = url.searchParams.get('k'), ck = /(?:^|;\s*)vk=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-      if (k && sameKey(k)) { res.writeHead(302, { 'Set-Cookie': `vk=${KEY}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`, Location: '/' }); return res.end(); }
-      if (!ck || !sameKey(ck)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Accès privé. Ouvre le lien complet donné par le script « acces-a-distance ».'); }
+      if (k && sameKey(k)) { res.writeHead(302, { 'Set-Cookie': `vk=${KEY}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`, Location: '/' }); return res.end(); }
+      if (!ck || !sameKey(ck)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Accès privé. Ouvre ton lien complet, celui qui finit par ?k=…'); }
     } else if (url.pathname === '/api/key') return json(res, { key: KEY });
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     let rel = decodeURIComponent(url.pathname);
