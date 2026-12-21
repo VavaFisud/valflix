@@ -59,6 +59,8 @@ Tu es responsable de ce que tu télécharges : ne prends que des œuvres libres 
 
 ## Sous-titres
 
+Version serveur : dès qu'un titre est ajouté, VALFLIX cherche tout seul ses sous-titres français et anglais et les met dans les pistes du lecteur (marqués « internet »). Il prend d'abord ceux qui correspondent le mieux à la copie, puis, une fois le fichier entièrement reçu, vérifie sur le son lesquels tombent sur les dialogues et les recale. Une langue déjà fournie avec le torrent n'est pas cherchée en double. Si tu as déjà choisi une langue de sous-titres, elle est remise d'elle-même sur les titres suivants.
+
 Dans le lecteur, bouton sous-titres : pistes du torrent, pistes intégrées au fichier, ou import d'un fichier .srt, .vtt ou .ass (on peut aussi le glisser sur la vidéo).
 
 Version serveur : dans le lecteur, panneau des sous-titres, choisis une langue puis « Chercher sur internet ». VALFLIX récupère sur OpenSubtitles les sous-titres les plus proches de ta copie du film, garde ceux qui tombent le mieux sur les dialogues et les enregistre déjà calés. « Chercher une autre version » essaie les suivants. Si le film n'est pas encore assez téléchargé pour être écouté, les sous-titres sont ajoutés sans vérification : « Caler automatiquement » les corrige ensuite.

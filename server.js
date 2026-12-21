@@ -10,7 +10,7 @@ import os from 'node:os';
 import WebTorrent from 'webtorrent';
 import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
 import { speechTrack, parseCues, align } from './subsync.js';
-import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb, browse } from './finder.js';
+import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb, browse, findImdbTmdb } from './finder.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
@@ -69,7 +69,7 @@ function wire(t, id) {
     e.rawName = t.name; e.size = t.length;
     e.files = t.files.map((f, idx) => ({ idx, name: f.name, path: f.path, length: f.length }));
     if (t.torrentFile) fsp.writeFile(path.join(TOR, id + '.torrent'), t.torrentFile).catch(() => {});
-    save(); fetchMeta(id).catch(() => {});
+    save(); fetchMeta(id).catch(() => {}); autoFirst(id);
     // Pas assez de place pour ce qu'il reste à recevoir : on retire le titre plutôt que de remplir le disque.
     freeBytes().then(free => {
       if (free - t.length * (1 - t.progress) >= MIN_FREE || !lib.titles[id]) return;
@@ -77,7 +77,7 @@ function wire(t, id) {
       removeTitle(id).catch(() => {});
     });
   });
-  t.on('done', () => { const e = lib.titles[id]; if (e) { e.done = true; e.progress = 1; save(); } });
+  t.on('done', () => { const e = lib.titles[id]; if (e) { e.done = true; e.progress = 1; save(); autoFirst(id); } });
   t.on('error', e => { console.error('[torrent]', id.slice(0, 8), e.message); if (active.get(id) === t) active.delete(id); });
 }
 function start(id) {
@@ -216,7 +216,7 @@ async function fetchMeta(id, force = false) {
   if (!e || (e.meta && !force) || !e.rawName) return;
   // La fiche IMDb du torrent donne le bon film à coup sûr ; à défaut, on cherche par le nom.
   const p = parseName(e.rawName), series = /\b(S\d{1,2}|seasons?|saisons?|complete|int[ée]grale)\b/i.test(e.rawName.replace(/[._]/g, ' ')) || videosOf(e).length > 2;
-  if (!e.imdb) { e.imdb = imdbHint.get(id) || await findImdb(p.title, p.year, series).catch(() => '') || undefined; }
+  if (!e.imdb) { e.imdb = imdbHint.get(id) || await findImdb(p.title, p.year, series).catch(() => '') || await findImdbTmdb(p.title, p.year, series, key) || undefined; }
   let m = e.imdb ? await metaByImdb(e.imdb, key, series).catch(() => null) : null;
   if (!m && key) m = await tmdbMeta(e.rawName, key).catch(() => null);
   if (m && lib.titles[id]) { lib.titles[id].meta = m; save(); }
@@ -399,14 +399,14 @@ async function subVtt(id, idx, kind, ref) {
 const speechCache = new Map();
 let syncQueue = Promise.resolve();
 // Bande « ça parle » d'un fichier (gardée en mémoire et sur le disque : l'analyse décode 45 minutes de son).
-async function speechOf(id, idx, audio, timeout) {
+async function speechOf(id, idx, audio, timeout, low) {
   await fileOf(id, idx);
   const info = await probe(id, idx), key = `${id}:${idx}:${audio}`, file = path.join(SUBS, `${id}_${idx}_voix${audio}.bin`);
   if (!info.audio[audio]) throw Object.assign(new Error('Ce fichier n\'a pas de son à analyser.'), { status: 422 });
   let sp = speechCache.get(key);
   if (!sp) {
     try { const b = await fsp.readFile(file); sp = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + (b.length & ~3))); } catch {}
-    if (!sp) { sp = await speechTrack(streamUrl(id, idx), { audio, channels: info.audio[audio].channels, ...(timeout ? { timeout } : {}) }); fsp.writeFile(file, Buffer.from(sp.buffer, sp.byteOffset, sp.byteLength)).catch(() => {}); }
+    if (!sp) { sp = await speechTrack(streamUrl(id, idx), { audio, channels: info.audio[audio].channels, ...(timeout ? { timeout } : {}), low: !!low }); fsp.writeFile(file, Buffer.from(sp.buffer, sp.byteOffset, sp.byteLength)).catch(() => {}); }
     if (speechCache.size >= 3) speechCache.delete(speechCache.keys().next().value);
     speechCache.set(key, sp);
   }
@@ -431,45 +431,116 @@ function subSync(id, idx, kind, ref, audio) {
 // ───────────────────────── sous-titres cherchés sur internet ─────────────────────────
 // On récupère les quelques sous-titres les plus proches de cette copie du film, puis on garde celui qui tombe
 // le mieux sur les dialogues (même analyse que le calage automatique) et on l'enregistre déjà calé.
-function subFind(id, idx, lang, audio) {
-  const job = syncQueue.then(async () => {
-    const e = lib.titles[id], f = e?.files?.[idx], name = SUB_LANGS[lang]?.[0];
-    if (!f || !name) throw Object.assign(new Error('Sous-titres introuvables.'), { status: 404 });
-    const p = parseName(e.rawName || f.name), fp = parseName(f.name), series = fp.season != null && fp.episode != null;
-    if (!e.imdb) {
-      // 1. la fiche notée par l'index de torrents pour ce torrent précis ; 2. sinon, le catalogue, par le nom
-      if (!imdbHint.has(id)) await searchTorrents(`${p.title}${p.year ? ' ' + p.year : ''}`).catch(() => {});
-      e.imdb = imdbHint.get(id) || await findImdb(p.title, p.year || fp.year, series) || (fp.title !== p.title ? await findImdb(fp.title, fp.year, series) : '');
-      if (e.imdb) save();
-    }
-    if (!e.imdb) throw Object.assign(new Error('Je n\'ai pas reconnu ce titre, donc pas de sous-titres trouvés. Importe un fichier .srt à la place.'), { status: 404 });
-    const list = await listSubs(e.imdb, lang, `${e.rawName || ''} ${f.name}`, series ? fp.season : null, series ? fp.episode : null)
-      .catch(() => { throw Object.assign(new Error('Le site de sous-titres ne répond pas pour l\'instant. Réessaie dans une minute.'), { status: 502 }); });
-    const have = new Set((e.subs?.[idx] || []).map(x => x.os).filter(Boolean));
-    const pool = list.filter(x => !have.has(x.id)).slice(0, 6);
-    if (!pool.length) throw Object.assign(new Error(list.length ? `Plus d'autres sous-titres en ${name.toLowerCase()} à essayer pour ce titre.` : `Aucun sous-titre en ${name.toLowerCase()} trouvé pour ce titre.`), { status: 404 });
-    let cands = (await Promise.all(pool.map(async c => { try { const vtt = await toVtt(await fetchSub(c.url), '.srt'); return { ...c, vtt, cues: parseCues(vtt) }; } catch { return null; } }))).filter(c => c && c.cues.length >= 20);
-    const most = Math.max(0, ...cands.map(c => c.cues.length));
-    cands = cands.filter(c => c.cues.length >= most * 0.4); // écarte les sous-titres « forcés » (seulement les passages en langue étrangère)
-    if (!cands.length) throw Object.assign(new Error('Les sous-titres trouvés sont illisibles. Réessaie, ou importe un fichier .srt.'), { status: 502 });
-    let pick = cands[0], checked = false;
-    if (HAS_FFMPEG) {
-      const t = active.get(id), whole = t?.ready ? t.files[idx]?.progress >= 1 : !!e.done;
-      const sp = await speechOf(id, idx, audio, whole ? 0 : 40000).catch(() => null);
-      if (sp) {
-        const ok = cands.map(c => ({ c, r: align(c.cues, sp) })).filter(x => sure(x.r)).sort((a, b) => b.r.z - a.r.z)[0];
-        if (ok) { pick = ok.c; checked = true; if (ok.r.ratio !== 1 || Math.abs(ok.r.shift) >= 0.15) pick = { ...pick, vtt: retime(pick.vtt, ok.r.shift, ok.r.ratio) }; }
-      }
-    }
-    const sid = Date.now().toString(36), list0 = ((e.subs ||= {})[idx] ||= []);
-    const n = list0.filter(x => x.label === name || x.label.startsWith(name + ' ')).length, label = n ? `${name} ${n + 1}` : name;
-    await fsp.writeFile(path.join(SUBS, `${id}_${idx}_u${sid}.vtt`), pick.vtt);
-    list0.unshift({ id: sid, label, os: pick.id, web: true }); save();
-    return { key: 'u/' + sid, label, checked, release: pick.release.slice(0, 120) };
-  });
-  syncQueue = job.catch(() => {});
-  return job;
+const inSync = fn => { const job = syncQueue.then(fn); syncQueue = job.catch(() => {}); return job; };
+const oops = (status, msg) => Object.assign(new Error(msg), { status });
+let sidSeq = 0;
+const newSid = () => Date.now().toString(36) + (sidSeq++ % 36).toString(36);
+const wholeFile = (id, idx) => { const t = active.get(id); return t?.ready ? t.files[idx]?.progress >= 1 : !!lib.titles[id]?.done; };
+const subFile = (id, idx, sid) => path.join(SUBS, `${id}_${idx}_u${sid}.vtt`);
+
+// Les sous-titres candidats pour un fichier, du plus proche de cette copie au plus éloigné (déjà téléchargés et lus).
+async function subCands(id, idx, lang, skip) {
+  const e = lib.titles[id], f = e?.files?.[idx], name = SUB_LANGS[lang]?.[0];
+  if (!f || !name) throw oops(404, 'Sous-titres introuvables.');
+  const p = parseName(e.rawName || f.name), fp = parseName(f.name), series = fp.season != null && fp.episode != null;
+  if (!e.imdb) {
+    // 1. la fiche notée par l'index de torrents pour ce torrent précis ; 2. sinon, le catalogue, par le nom
+    if (!imdbHint.has(id)) await searchTorrents(`${p.title}${p.year ? ' ' + p.year : ''}`).catch(() => {});
+    e.imdb = imdbHint.get(id) || await findImdb(p.title, p.year || fp.year, series) || (fp.title !== p.title ? await findImdb(fp.title, fp.year, series) : '') || await findImdbTmdb(p.title, p.year || fp.year, series, lib.config.tmdbKey);
+    if (e.imdb) save();
+  }
+  if (!e.imdb) throw oops(404, 'Je n\'ai pas reconnu ce titre, donc pas de sous-titres trouvés. Importe un fichier .srt à la place.');
+  const list = await listSubs(e.imdb, lang, `${e.rawName || ''} ${f.name}`, series ? fp.season : null, series ? fp.episode : null)
+    .catch(() => { throw oops(502, 'Le site de sous-titres ne répond pas pour l\'instant. Réessaie dans une minute.'); });
+  const pool = list.filter(x => !skip.has(x.id)).slice(0, 6);
+  if (!pool.length) throw oops(404, list.length ? `Plus d'autres sous-titres en ${name.toLowerCase()} à essayer pour ce titre.` : `Aucun sous-titre en ${name.toLowerCase()} trouvé pour ce titre.`);
+  let cands = (await Promise.all(pool.map(async c => { try { const vtt = await toVtt(await fetchSub(c.url), '.srt'); return { ...c, vtt, cues: parseCues(vtt) }; } catch { return null; } }))).filter(c => c && c.cues.length >= 20);
+  const most = Math.max(0, ...cands.map(c => c.cues.length));
+  cands = cands.filter(c => c.cues.length >= most * 0.4); // écarte les sous-titres « forcés » (seulement les passages en langue étrangère)
+  if (!cands.length) throw oops(502, 'Les sous-titres trouvés sont illisibles. Réessaie, ou importe un fichier .srt.');
+  return { e, name, cands };
 }
+// Parmi les candidats, celui qui tombe le plus nettement sur les dialogues (rien si aucun n'est sûr).
+const bestAligned = (cands, sp) => cands.map(c => ({ c, r: align(c.cues, sp) })).filter(x => sure(x.r)).sort((a, b) => b.r.z - a.r.z)[0];
+const timed = ok => (ok.r.ratio !== 1 || Math.abs(ok.r.shift) >= 0.15 ? retime(ok.c.vtt, ok.r.shift, ok.r.ratio) : ok.c.vtt);
+
+// On garde le sous-titre qui tombe le mieux sur les dialogues (même analyse que le calage automatique), enregistré déjà calé.
+// quick : sans analyser le son (fichier pas encore reçu) ; on prend alors le plus proche de cette copie d'après son nom.
+async function subFindNow(id, idx, lang, audio, o = {}) {
+  const { e, name, cands } = await subCands(id, idx, lang, new Set((lib.titles[id]?.subs?.[idx] || []).map(x => x.os).filter(Boolean)));
+  let pick = cands[0], vtt = pick.vtt, checked = false, analysed = false;
+  if (HAS_FFMPEG && !o.quick) {
+    const whole = wholeFile(id, idx);
+    const sp = await speechOf(id, idx, audio, whole ? 0 : 40000, o.auto).catch(() => null);
+    if (sp) { analysed = whole; const ok = bestAligned(cands, sp); if (ok) { pick = ok.c; vtt = timed(ok); checked = true; } }
+  }
+  if (lib.titles[id] !== e) throw oops(404, 'Sous-titres introuvables.');
+  const sid = newSid(), list0 = ((e.subs ||= {})[idx] ||= []);
+  const n = list0.filter(x => x.label === name || x.label.startsWith(name + ' ')).length, label = n ? `${name} ${n + 1}` : name;
+  await fsp.writeFile(subFile(id, idx, sid), vtt);
+  list0.unshift({ id: sid, label, os: pick.id, web: true, ...(o.auto ? { auto: true, lang } : {}), ...(checked ? { checked: true } : analysed ? { tried: true } : {}) }); save();
+  return { key: 'u/' + sid, label, checked, release: pick.release.slice(0, 120) };
+}
+const subFind = (id, idx, lang, audio) => inSync(() => subFindNow(id, idx, lang, audio));
+
+// ───────────────────────── sous-titres cherchés tout seuls ─────────────────────────
+// Dès qu'un titre est ajouté, on met ses sous-titres français et anglais dans les pistes (le plus proche de la copie).
+// Une fois le fichier entièrement reçu, on vérifie sur le son lequel tombe sur les dialogues et on le recale.
+const AUTO_LANGS = ['en', 'fr']; // le français en dernier : il arrive en tête des pistes
+const autoBusy = new Set();
+let autoQueue = Promise.resolve();
+function autoSubs(id, idxs) {
+  const e = lib.titles[id];
+  if (!e?.files || lib.config.autoSubs === false) return;
+  for (const idx of idxs) {
+    const k = `${id}:${idx}`;
+    if (autoBusy.has(k) || !e.files[idx]) continue;
+    const st = ((e.autoSubs ||= {})[idx] ||= {}), own = subList(e, idx, null).filter(x => x.source !== 'internet').map(x => x.label.toLowerCase());
+    for (const l of AUTO_LANGS) if (!st[l] && own.some(n => n.startsWith(SUB_LANGS[l][0].toLowerCase()))) st[l] = 'own'; // déjà fournie avec le torrent
+    const todo = AUTO_LANGS.filter(l => !st[l]);
+    const toCheck = () => (HAS_FFMPEG && wholeFile(id, idx) ? (lib.titles[id]?.subs?.[idx] || []).filter(x => x.auto && !x.checked && !x.tried) : []);
+    if (!todo.length && !toCheck().length) continue;
+    autoBusy.add(k);
+    autoQueue = autoQueue.then(async () => {
+      for (const lang of todo) {
+        if (lib.titles[id] !== e) return;
+        try {
+          if (HAS_FFMPEG && wholeFile(id, idx)) await inSync(() => subFindNow(id, idx, lang, 0, { auto: true }));
+          else await subFindNow(id, idx, lang, 0, { auto: true, quick: true });
+          st[lang] = 'ok';
+        } catch (err) { if (err.status === 404) st[lang] = 'none'; } // site en panne : on réessaiera au prochain passage
+        save();
+      }
+      if (lib.titles[id] === e && toCheck().length) await inSync(() => autoCheck(id, idx, toCheck()));
+    }).catch(err => console.error('[sous-titres]', err.message)).finally(() => autoBusy.delete(k));
+  }
+}
+async function autoCheck(id, idx, pending) {
+  const sp = await speechOf(id, idx, 0, 0, true).catch(() => null), e = lib.titles[id];
+  if (!sp || !e) return;
+  for (const x of pending) {
+    const list = e.subs?.[idx] || [];
+    if (!list.includes(x)) continue; // retiré entre-temps
+    x.tried = true;
+    try {
+      const { cands } = await subCands(id, idx, x.lang, new Set(list.filter(y => y !== x).map(y => y.os).filter(Boolean)));
+      const ok = bestAligned(cands, sp);
+      if (ok && (e.subs?.[idx] || []).includes(x)) {
+        const vtt = timed(ok);
+        if (ok.c.id !== x.os || vtt !== ok.c.vtt) {
+          // nouvelle clé : un réglage manuel fait sur l'ancienne version ne s'ajoute pas au calage
+          const sid = newSid(), old = x.id;
+          await fsp.writeFile(subFile(id, idx, sid), vtt);
+          x.id = sid; x.os = ok.c.id;
+          fsp.rm(subFile(id, idx, old), { force: true }).catch(() => {});
+        }
+        x.checked = true; delete x.tried;
+      }
+    } catch {}
+    save();
+  }
+}
+const autoFirst = id => { const e = lib.titles[id]; if (e) autoSubs(id, videosOf(e).slice(0, 8).map(f => f.idx)); };
 
 async function api(req, res, url) {
   const seg = url.pathname.split('/').filter(Boolean).slice(1); // sans "api"
@@ -562,7 +633,9 @@ async function api(req, res, url) {
     const ext = path.extname(entry.files[idx].name).toLowerCase();
     const direct = !HAS_FFMPEG || (DIRECT_EXT.has(ext) && (!info || ((!info.video || V_OK.has(info.video.codec)) && (!info.audio.length || A_OK.has(info.audio[0].codec)))));
     const s = sum(entry); const pos = s.files.findIndex(f => f.idx === idx);
+    autoSubs(id, [idx, ...(s.kind === 'series' && s.files[pos + 1] ? [s.files[pos + 1].idx] : [])]);
     return json(res, {
+      subsPending: autoBusy.has(`${id}:${idx}`),
       mode: direct ? 'direct' : 'convert', video: info?.video ? { width: info.video.width, height: info.video.height } : null, copy: !!(info?.video && COPY_OK.has(info.video.codec)), duration: info?.duration || 0,
       audio: (info?.audio || []).map(x => ({ n: x.n, label: [langName(x.lang) || 'Piste ' + (x.n + 1), x.title && x.title !== langName(x.lang) && x.title.length <= 24 ? x.title : '', x.channels > 2 ? x.channels === 6 ? '5.1' : x.channels + ' canaux' : ''].filter(Boolean).join(' · ') })),
       subs: subList(entry, idx, info), title: s.name, kind: s.kind, file: s.files[pos] || null, next: s.kind === 'series' ? s.files[pos + 1] || null : null, episodes: s.kind === 'series' ? s.files : [], resume: entry.watchBy?.[me.id]?.[idx]?.t || 0,
@@ -593,6 +666,7 @@ async function api(req, res, url) {
     try { return json(res, await subSync(id, idx, d, e2, Math.max(0, +q.get('a') || 0))); }
     catch (err) { return json(res, { error: err.status ? err.message : 'Calage automatique impossible pour l\'instant : le son du film n\'a pas pu être lu (fichier pas assez téléchargé ?). Règle les sous-titres avec − et +.' }, err.status || 500); }
   }
+  if (a === 'sublist' && M === 'GET') return json(res, { subs: subList(entry, idx, await probe(id, idx).catch(() => null)), pending: autoBusy.has(`${id}:${idx}`) });
   if (a === 'subfind' && M === 'GET') {
     try { return json(res, await subFind(id, idx, q.get('lang') || 'fr', Math.max(0, +q.get('a') || 0))); }
     catch (err) { return json(res, { error: err.status ? err.message : 'La recherche de sous-titres a échoué. Réessaie dans une minute.' }, err.status || 500); }

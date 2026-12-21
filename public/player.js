@@ -82,6 +82,24 @@ function shiftAudio(by) {
 }
 const FIND_LANGS = [['fr', 'Français'], ['en', 'Anglais'], ['es', 'Espagnol'], ['it', 'Italien'], ['de', 'Allemand'], ['pt', 'Portugais'], ['ar', 'Arabe']];
 const findLang = () => { const l = localStorage.getItem('vf-sublang'); return FIND_LANGS.some(x => x[0] === l) ? l : 'fr'; };
+// Le serveur cherche tout seul les sous-titres d'un titre ajouté : tant que ça tourne, on recharge la liste des pistes.
+async function watchSubs(s) {
+  s.subsPending = true;
+  for (let i = 0; i < 80 && S === s && s.subsPending; i++) {
+    await new Promise(r => setTimeout(r, 3000));
+    if (S !== s) return;
+    let r; try { r = await call('GET', `/api/sublist/${s.id}/${s.idx}`); } catch { continue; }
+    if (S !== s) return;
+    const before = new Set(s.info.subs.map(x => x.key)), fresh = r.subs.filter(x => !before.has(x.key)), cur = s.info.subs.find(x => x.key === s.subKey);
+    s.info.subs = r.subs; s.subsPending = !!r.pending;
+    const pref = localStorage.getItem('vf-sub');
+    // la piste choisie a été remplacée par sa version recalée, ou la langue préférée vient d'arriver
+    const swap = cur && !r.subs.some(x => x.key === cur.key) ? r.subs.find(x => x.label === cur.label) : !s.subKey && pref ? fresh.find(x => x.label.toLowerCase() === pref.toLowerCase()) : null;
+    if (swap) await setSub(swap.key, swap.label, true);
+    if (S === s && s.panel === 'subs' && (fresh.length || swap || !r.pending)) panel('subs', true);
+  }
+  if (S === s && s.subsPending) { s.subsPending = false; if (s.panel === 'subs') panel('subs', true); }
+}
 async function findSub() {
   const s = S; if (!s?.info || s.finding) return;
   s.finding = true; if (s.panel === 'subs') panel('subs', true);
@@ -132,8 +150,10 @@ export async function openPlayer(id, idx, { onClose, onNav } = {}) {
   const resume = info.resume > 10 && (!s.dur || info.resume < s.dur * 0.95) ? info.resume : 0;
   start(resume);
   const pref = localStorage.getItem('vf-sub');
-  const match = pref && info.subs.find(x => x.label.toLowerCase() === pref.toLowerCase());
+  // à langue égale, la piste fournie avec le film passe avant celle trouvée sur internet : elle est forcément calée
+  const same = pref ? info.subs.filter(x => x.label.toLowerCase() === pref.toLowerCase()) : [], match = same.find(x => x.source !== 'internet') || same[0];
   if (match) setSub(match.key, match.label, true);
+  if (info.subsPending) watchSubs(s);
   wake();
 }
 
@@ -309,7 +329,7 @@ function panel(name, keep) {
   if (name === 'subs') {
     const audio = s.info.audio.length ? s.info.audio : [{ n: 0, label: 'Piste d\'origine' }], can = !!store.lib.ffmpeg && !WEB;
     el.innerHTML = `<div class="pp-cols"><div class="pp-col"><h4>Audio</h4>${audio.map(a => `<button class="pp-item${a.n === s.audio ? ' sel' : ''}" data-audio="${a.n}">${esc(a.label)}</button>`).join('')}</div>
-      <div class="pp-col"><h4>Sous-titres</h4><button class="pp-item${!s.subKey ? ' sel' : ''}" data-sub="">Désactivés</button>${s.info.subs.map(x => `<button class="pp-item${x.key === s.subKey ? ' sel' : ''}" data-sub="${esc(x.key)}" data-label="${esc(x.label)}">${esc(x.label)}<small>${esc(x.source)}</small></button>`).join('')}</div></div>
+      <div class="pp-col"><h4>Sous-titres</h4><button class="pp-item${!s.subKey ? ' sel' : ''}" data-sub="">Désactivés</button>${s.info.subs.map(x => `<button class="pp-item${x.key === s.subKey ? ' sel' : ''}" data-sub="${esc(x.key)}" data-label="${esc(x.label)}">${esc(x.label)}<small>${esc(x.source)}</small></button>`).join('')}${s.subsPending ? '<div class="pp-wait">Recherche de sous-titres sur internet…</div>' : ''}</div></div>
       <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span>${WEB ? '' : `<div class="pp-find"><select data-findlang aria-label="Langue des sous-titres à chercher"${s.finding ? ' disabled' : ''}>${FIND_LANGS.map(([c, n]) => `<option value="${c}"${c === findLang() ? ' selected' : ''}>${n}</option>`).join('')}</select><button class="btn red" data-a="findsub"${s.finding ? ' disabled' : ''}>${s.finding ? 'Recherche en cours…' : s.info.subs.some(x => x.source === 'internet') ? 'Chercher une autre version' : 'Chercher sur internet'}</button></div>`}</div>
       <div class="pp-sync"><h4>Synchronisation</h4>
         <div class="sync-row"><b>Son</b><div class="sync"><button data-ad="-50" aria-label="Avancer le son de 50 millisecondes"${can ? '' : ' disabled'}>−</button><output>${fmtAd(s.ad)}</output><button data-ad="50" aria-label="Retarder le son de 50 millisecondes"${can ? '' : ' disabled'}>+</button></div><span>${can ? 'Le son arrive avant l\'image : appuie sur +. Après l\'image : sur −.' : 'Réglage du son : seulement dans la version serveur.'}</span>${s.ad ? '<button class="sync-link" data-ad="0">Remettre à zéro</button>' : ''}</div>

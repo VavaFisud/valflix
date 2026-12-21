@@ -125,8 +125,16 @@ export function subList(e, idx, info) {
     const tail = base.toLowerCase().startsWith(stem) && base.length > stem.length ? base.slice(stem.length).replace(/^[.\-_ ]+/, '') || base : base;
     out.push({ key: 'f/' + f.idx, label: LANGS[tail.toLowerCase()] || tail, source: 'torrent' });
   }
-  for (const s of info?.subs || []) if (s.text) out.push({ key: 'e/' + s.index, label: s.title || langName(s.lang) || 'Piste ' + s.index, source: 'intégré' });
+  // Pistes intégrées au fichier : la langue d'abord (le titre de la piste est souvent « full » ou « SDH »), numérotées si elles se répètent.
+  const seen = {};
+  for (const s of info?.subs || []) {
+    if (!s.text) continue;
+    const lang = langName(s.lang), t = String(s.title || '').trim(), low = t.toLowerCase();
+    const extra = /forc/.test(low) ? 'forcés' : /sdh|hearing|malentendant|\bcc\b/.test(low) ? 'malentendants' : /comment/.test(low) ? 'commentaires' : '';
+    const base = lang ? (extra ? `${lang} · ${extra}` : lang) : t || 'Piste ' + s.index, n = (seen[base] = (seen[base] || 0) + 1);
+    out.push({ key: 'e/' + s.index, label: n > 1 ? `${base} ${n}` : base, source: 'intégré' });
+  }
   return out;
 }
-export const LANGS = { fre: 'Français', fra: 'Français', fr: 'Français', eng: 'Anglais', en: 'Anglais', spa: 'Espagnol', es: 'Espagnol', ger: 'Allemand', deu: 'Allemand', de: 'Allemand', ita: 'Italien', it: 'Italien', jpn: 'Japonais', ja: 'Japonais', por: 'Portugais', pt: 'Portugais', kor: 'Coréen', ko: 'Coréen', rus: 'Russe', ru: 'Russe', pol: 'Polonais', pl: 'Polonais', nl: 'Néerlandais', tur: 'Turc', tr: 'Turc', swe: 'Suédois', sv: 'Suédois', ara: 'Arabe', ar: 'Arabe', zh: 'Chinois', chi: 'Chinois', zho: 'Chinois', dut: 'Néerlandais', nld: 'Néerlandais' };
+export const LANGS = { fre: 'Français', fra: 'Français', fr: 'Français', eng: 'Anglais', en: 'Anglais', spa: 'Espagnol', es: 'Espagnol', ger: 'Allemand', deu: 'Allemand', de: 'Allemand', ita: 'Italien', it: 'Italien', jpn: 'Japonais', ja: 'Japonais', por: 'Portugais', pt: 'Portugais', kor: 'Coréen', ko: 'Coréen', rus: 'Russe', ru: 'Russe', pol: 'Polonais', pl: 'Polonais', nl: 'Néerlandais', tur: 'Turc', tr: 'Turc', swe: 'Suédois', sv: 'Suédois', ara: 'Arabe', ar: 'Arabe', zh: 'Chinois', chi: 'Chinois', zho: 'Chinois', dut: 'Néerlandais', nld: 'Néerlandais' , dan: 'Danois', da: 'Danois', fin: 'Finnois', fi: 'Finnois', nor: 'Norvégien', nob: 'Norvégien', no: 'Norvégien', cze: 'Tchèque', ces: 'Tchèque', cs: 'Tchèque', hun: 'Hongrois', hu: 'Hongrois', gre: 'Grec', ell: 'Grec', el: 'Grec', heb: 'Hébreu', he: 'Hébreu', rum: 'Roumain', ron: 'Roumain', ro: 'Roumain', ukr: 'Ukrainien', uk: 'Ukrainien', hin: 'Hindi', hi: 'Hindi', tha: 'Thaï', th: 'Thaï', vie: 'Vietnamien', vi: 'Vietnamien', ind: 'Indonésien', id: 'Indonésien' };
 export const langName = l => LANGS[(l || '').toLowerCase()] || (l && l !== 'und' ? l.toUpperCase() : '');

@@ -4,15 +4,17 @@
 // 2. On cherche le décalage (et, au besoin, le rapport de vitesse 25 ↔ 23,976 images/s) pour lequel les sous-titres
 //    tombent le mieux sur les moments où ça parle.
 import { spawn } from 'node:child_process';
+import os from 'node:os';
 
 export const FRAME = 0.02;          // secondes par tranche
 const RATE = 8000, N = RATE * FRAME; // 160 échantillons par tranche
 const MAX_SEC = 45 * 60;            // on analyse au plus les 45 premières minutes
 
-function decode(url, audio, pan, maxSec, timeout) {
+function decode(url, audio, pan, maxSec, timeout, low) {
   return new Promise((resolve, reject) => {
     const af = `${pan ? 'pan=mono|c0=FC,' : ''}highpass=f=250,lowpass=f=3400,aresample=${RATE}:async=1:first_pts=0`;
     const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-vn', '-sn', '-dn', '-i', url, '-map', `0:a:${audio}`, '-t', String(maxSec), '-af', af, '-ac', '1', '-f', 's16le', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (low) { try { os.setPriority(p.pid, 15); } catch {} } // analyse lancée toute seule : elle laisse la place à la lecture
     const energy = []; let rest = Buffer.alloc(0), err = '';
     const to = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('délai dépassé')); }, timeout);
     p.stderr.on('data', d => { if (err.length < 2000) err += d; });
@@ -32,10 +34,10 @@ function decode(url, audio, pan, maxSec, timeout) {
 }
 
 // Activité de parole par tranche, entre 0 et 1.
-export async function speechTrack(url, { audio = 0, channels = 2, maxSec = MAX_SEC, timeout = 240000 } = {}) {
+export async function speechTrack(url, { audio = 0, channels = 2, maxSec = MAX_SEC, timeout = 240000, low = false } = {}) {
   let db;
-  if (channels >= 5) { try { db = await decode(url, audio, true, maxSec, timeout); } catch {} }
-  if (!db || db.length < 50) db = await decode(url, audio, false, maxSec, timeout);
+  if (channels >= 5) { try { db = await decode(url, audio, true, maxSec, timeout, low); } catch {} }
+  if (!db || db.length < 50) db = await decode(url, audio, false, maxSec, timeout, low);
   const n = db.length; if (n < 3000) throw new Error('son trop court');
   const sorted = Float32Array.from(db).sort(), floor = sorted[Math.floor(n * 0.1)], top = sorted[Math.floor(n * 0.97)];
   const span = Math.max(6, top - floor), gate = floor + span * 0.3;

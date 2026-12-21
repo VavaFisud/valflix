@@ -184,6 +184,18 @@ export async function titleInfo(key, tmdbKey) {
     return null;
   });
 }
+// Fiche IMDb d'un titre par TMDB, quand le catalogue public ne le connaît pas (courts-métrages, titres français…).
+export async function findImdbTmdb(title, year, series, tmdbKey) {
+  if (!tmdbKey || !title) return '';
+  try {
+    const kind = series ? 'tv' : 'movie', norm = v => String(v || '').toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '');
+    const j = await getJson(tmdbUrl(`/search/${kind}`, tmdbKey, { query: title, ...(year ? { [series ? 'first_air_date_year' : 'year']: String(year) } : {}) }));
+    const hit = (j.results || []).find(x => [x.title, x.name, x.original_title, x.original_name].some(n => norm(n) === norm(title)));
+    if (!hit) return '';
+    const ids = await getJson(tmdbUrl(`/${kind}/${hit.id}/external_ids`, tmdbKey));
+    return /^tt\d+$/.test(ids.imdb_id || '') ? ids.imdb_id : '';
+  } catch { return ''; }
+}
 // Les torrents d'un titre précis : par sa fiche IMDb (résultats exacts), sinon par son nom.
 export async function versionsFor(info) {
   let data = info.imdb ? await searchTorrents(info.imdb).catch(() => null) : null;
