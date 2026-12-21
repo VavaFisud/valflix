@@ -1,5 +1,6 @@
 // Recherche sur internet : torrents (index public The Pirate Bay, Torrents-CSV en secours) et sous-titres (OpenSubtitles).
 // Aucune clé à fournir. Rien n'est téléchargé ici à part du texte : la liste des résultats et les fichiers de sous-titres.
+import { gunzipSync } from 'node:zlib';
 import { parseName } from './public/shared.js';
 
 const HEAD = { 'User-Agent': 'Mozilla/5.0 (VALFLIX)', Accept: 'application/json' };
@@ -99,20 +100,42 @@ function closeness(sub, release) {
   if (/\b(forced|forces?)\b/i.test(a)) n -= 6;
   return n;
 }
-export async function listSubs(imdb, lang, release, season, episode) {
-  const codes = (SUB_LANGS[lang] || SUB_LANGS.fr).slice(1);
+const SUB_HOSTS = /^https:\/\/(?:[a-z0-9.-]+\.strem\.io|dl\.opensubtitles\.org)\//i;
+const rank = list => list.sort((a, b) => b.score - a.score || a.i - b.i);
+// Source principale : le catalogue de sous-titres de Stremio (OpenSubtitles), quelques fichiers par langue.
+async function listSubsMain(imdb, codes, release, season, episode) {
   const where = season != null && episode != null ? `series/${imdb}:${season}:${episode}` : `movie/${imdb}`;
   const j = await getJson(`https://opensubtitles-v3.strem.io/subtitles/${where}.json`, 20000);
-  return (j.subtitles || []).filter(x => codes.includes(x.lang) && /^https:\/\/[a-z0-9.-]+\.strem\.io\//i.test(x.url || ''))
-    .map((x, i) => ({ id: String(x.id), url: x.url, release: String(x.movieReleaseName || x.subtitleFileName || ''), score: closeness(x, release), i }))
-    .sort((a, b) => b.score - a.score || a.i - b.i);
+  return rank((j.subtitles || []).filter(x => codes.includes(x.lang) && SUB_HOSTS.test(x.url || ''))
+    .map((x, i) => ({ id: String(x.id), url: x.url, release: String(x.movieReleaseName || x.subtitleFileName || ''), score: closeness(x, release), i })));
 }
-export async function fetchSub(url) {
-  if (!/^https:\/\/[a-z0-9.-]+\.strem\.io\//i.test(url)) throw new Error('adresse refusée');
-  const r = await fetch(url, { headers: { 'User-Agent': HEAD['User-Agent'] }, signal: AbortSignal.timeout(15000) });
+// Source de secours : la recherche publique d'OpenSubtitles, pour les langues absentes de la première (souvent le français).
+async function listSubsOld(imdb, codes, release, season, episode) {
+  const code = codes.includes('fre') ? 'fre' : codes.includes('ger') ? 'ger' : codes[0], num = String(+imdb.slice(2));
+  const where = season != null && episode != null ? `episode-${episode}/imdbid-${num}/season-${season}` : `imdbid-${num}`;
+  const r = await fetch(`https://rest.opensubtitles.org/search/${where}/sublanguageid-${code}`, { headers: { 'User-Agent': 'TemporaryUserAgent', 'X-User-Agent': 'TemporaryUserAgent' }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error('HTTP ' + r.status);
-  const buf = Buffer.from(await r.arrayBuffer());
+  const j = await r.json();
+  return rank((Array.isArray(j) ? j : []).filter(x => x.SubFormat === 'srt' && String(x.SubSumCD || '1') === '1' && x.SubForeignPartsOnly !== '1' && SUB_HOSTS.test(x.SubDownloadLink || ''))
+    .map((x, i) => ({ id: 'o' + x.IDSubtitleFile, url: x.SubDownloadLink, release: String(x.MovieReleaseName || x.SubFileName || ''), score: closeness({ movieReleaseName: x.MovieReleaseName, subtitleFileName: x.SubFileName }, release) + (x.SubHearingImpaired === '1' ? -1 : 0), i })));
+}
+export async function listSubs(imdb, lang, release, season, episode) {
+  const codes = (SUB_LANGS[lang] || SUB_LANGS.fr).slice(1);
+  let main = null, list = [];
+  try { list = await listSubsMain(imdb, codes, release, season, episode); } catch (e) { main = e; }
+  if (list.length) return list;
+  try { return await listSubsOld(imdb, codes, release, season, episode); } catch (e) { if (main) throw main; return []; }
+}
+// Retire les répliques publicitaires que les sites de sous-titres glissent au début et à la fin.
+const SUB_AD = /opensubtitles|osdb\.link|%url%|valuer ces sous-titres|rate this subtitle|subtitles for any video|advertise your product|become vip member|www\.[a-z0-9-]+\.(?:com|org|net)\b.*(?:sous-titres|subtitles)|(?:sous-titres|subtitles) (?:par|by) .*www\./i;
+export const cleanSub = vtt => vtt.split(/\n{2,}/).filter((b, i) => i === 0 || !(/-->/.test(b) && SUB_AD.test(b))).join('\n\n');
+export async function fetchSub(url) {
+  if (!SUB_HOSTS.test(url)) throw new Error('adresse refusée');
+  const r = await fetch(url, { headers: { 'User-Agent': /opensubtitles\.org/i.test(url) ? 'TemporaryUserAgent' : HEAD['User-Agent'] }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  let buf = Buffer.from(await r.arrayBuffer());
   if (buf.length > 3 << 20) throw new Error('fichier trop gros');
+  if (buf[0] === 0x1f && buf[1] === 0x8b) buf = gunzipSync(buf, { maxOutputLength: 3 << 20 }); // la source de secours envoie les fichiers compressés
   return buf;
 }
 // Décale (et, au besoin, étire) tous les horaires d'un fichier de sous-titres.

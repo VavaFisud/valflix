@@ -10,7 +10,7 @@ import os from 'node:os';
 import WebTorrent from 'webtorrent';
 import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
 import { speechTrack, parseCues, align } from './subsync.js';
-import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb, browse, findImdbTmdb } from './finder.js';
+import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb, browse, findImdbTmdb, cleanSub } from './finder.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
@@ -454,7 +454,7 @@ async function subCands(id, idx, lang, skip) {
     .catch(() => { throw oops(502, 'Le site de sous-titres ne répond pas pour l\'instant. Réessaie dans une minute.'); });
   const pool = list.filter(x => !skip.has(x.id)).slice(0, 6);
   if (!pool.length) throw oops(404, list.length ? `Plus d'autres sous-titres en ${name.toLowerCase()} à essayer pour ce titre.` : `Aucun sous-titre en ${name.toLowerCase()} trouvé pour ce titre.`);
-  let cands = (await Promise.all(pool.map(async c => { try { const vtt = await toVtt(await fetchSub(c.url), '.srt'); return { ...c, vtt, cues: parseCues(vtt) }; } catch { return null; } }))).filter(c => c && c.cues.length >= 20);
+  let cands = (await Promise.all(pool.map(async c => { try { const vtt = cleanSub(await toVtt(await fetchSub(c.url), '.srt')); return { ...c, vtt, cues: parseCues(vtt) }; } catch { return null; } }))).filter(c => c && c.cues.length >= 20);
   const most = Math.max(0, ...cands.map(c => c.cues.length));
   cands = cands.filter(c => c.cues.length >= most * 0.4); // écarte les sous-titres « forcés » (seulement les passages en langue étrangère)
   if (!cands.length) throw oops(502, 'Les sous-titres trouvés sont illisibles. Réessaie, ou importe un fichier .srt.');
@@ -497,7 +497,7 @@ function autoSubs(id, idxs) {
     if (autoBusy.has(k) || !e.files[idx]) continue;
     const st = ((e.autoSubs ||= {})[idx] ||= {}), own = subList(e, idx, null).filter(x => x.source !== 'internet').map(x => x.label.toLowerCase());
     for (const l of AUTO_LANGS) if (!st[l] && own.some(n => n.startsWith(SUB_LANGS[l][0].toLowerCase()))) st[l] = 'own'; // déjà fournie avec le torrent
-    const todo = AUTO_LANGS.filter(l => !st[l]);
+    const todo = AUTO_LANGS.filter(l => !st[l] || st[l] === 'none' || (st[l] === 'vide' && Date.now() - (st.at || 0) > 3 * 864e5)); // rien trouvé : on réessaie trois jours plus tard
     const toCheck = () => (HAS_FFMPEG && wholeFile(id, idx) ? (lib.titles[id]?.subs?.[idx] || []).filter(x => x.auto && !x.checked && !x.tried) : []);
     if (!todo.length && !toCheck().length) continue;
     autoBusy.add(k);
@@ -508,7 +508,7 @@ function autoSubs(id, idxs) {
           if (HAS_FFMPEG && wholeFile(id, idx)) await inSync(() => subFindNow(id, idx, lang, 0, { auto: true }));
           else await subFindNow(id, idx, lang, 0, { auto: true, quick: true });
           st[lang] = 'ok';
-        } catch (err) { if (err.status === 404) st[lang] = 'none'; } // site en panne : on réessaiera au prochain passage
+        } catch (err) { if (err.status === 404) { st[lang] = 'vide'; st.at = Date.now(); } else if (st[lang] === 'none') delete st[lang]; } // site en panne : on réessaiera au prochain passage
         save();
       }
       if (lib.titles[id] === e && toCheck().length) await inSync(() => autoCheck(id, idx, toCheck()));
