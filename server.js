@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import WebTorrent from 'webtorrent';
 import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
+import { speechTrack, parseCues, align } from './subsync.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
@@ -156,7 +157,7 @@ const streamUrl = (id, idx) => `${SELF}/api/stream/${id}/${idx}`;
 const probing = new Map();
 function probe(id, idx) {
   const e = lib.titles[id];
-  if (e?.probe?.[idx]) return Promise.resolve(e.probe[idx]);
+  if (e?.probe?.[idx] && 'start' in e.probe[idx]) return Promise.resolve(e.probe[idx]);
   if (!HAS_FFMPEG) return Promise.reject(new Error('ffmpeg absent'));
   const key = id + ':' + idx;
   if (probing.has(key)) return probing.get(key);
@@ -166,6 +167,7 @@ function probe(id, idx) {
       const v = j.streams.find(s => s.codec_type === 'video' && s.disposition?.attached_pic !== 1);
       const info = {
         duration: +j.format?.duration || 0,
+        start: +j.format?.start_time || 0, // horodatage du tout début du fichier : le temps du lecteur compte à partir de là
         video: v ? { codec: v.codec_name, width: v.width, height: v.height, pix: v.pix_fmt } : null,
         audio: j.streams.filter(s => s.codec_type === 'audio').map((s, n) => ({ n, codec: s.codec_name, lang: s.tags?.language || '', title: s.tags?.title || '', channels: s.channels || 2 })),
         subs: j.streams.filter(s => s.codec_type === 'subtitle').map(s => ({ index: s.index, codec: s.codec_name, lang: s.tags?.language || '', title: s.tags?.title || '', text: TEXT_SUBS.has(s.codec_name) })),
@@ -256,19 +258,46 @@ async function serveStream(req, res, id, idx, download) {
   s.pipe(res);
 }
 
+// Première image que ffmpeg copiera pour un saut à t (l'image clé d'avant, pas forcément la plus proche) : on le lui demande
+// plutôt que de le deviner. Horodatages de la source, en secondes ; `dts` = l'instant où la piste vidéo commence.
+const copyStarts = new Map();
+async function copyStart(id, idx, t) {
+  const key = `${id}:${idx}:${t.toFixed(3)}`;
+  if (copyStarts.has(key)) return copyStarts.get(key);
+  const out = (await run('ffmpeg', ['-v', 'error', ...(t > 0 ? ['-ss', t.toFixed(3)] : []), '-i', streamUrl(id, idx), '-map', '0:v:0', '-c:v', 'copy', '-copyts', '-frames:v', '1', '-f', 'framecrc', '-'], { timeout: 25000 })).toString();
+  const tb = /#tb 0: (\d+)\/(\d+)/.exec(out), row = out.split('\n').find(l => /^\s*0,/.test(l))?.split(',').map(x => +x);
+  if (!tb || !row || !isFinite(row[2])) throw new Error('image clé introuvable');
+  const unit = +tb[1] / +tb[2], pts = row[2] * unit, r = { pts, dts: isFinite(row[1]) ? Math.min(pts, row[1] * unit) : pts };
+  if (copyStarts.size > 300) copyStarts.delete(copyStarts.keys().next().value);
+  copyStarts.set(key, r);
+  return r;
+}
+const AAC_LEAD = 1024 / 48000; // l'encodeur AAC ajoute un paquet d'amorce : tout le flux commence 21 ms plus tard
+
 async function serveVideo(req, res, id, idx, q) {
   if (!HAS_FFMPEG) return json(res, { error: 'ffmpeg absent' }, 501);
   await fileOf(id, idx);
   const info = await probe(id, idx).catch(() => null);
   const t = Math.max(0, +q.get('t') || 0), a = Math.max(0, +q.get('a') || 0);
+  const ad = Math.max(-10, Math.min(10, (+q.get('ad') || 0) / 1000)); // réglage manuel : retard du son en secondes (négatif = son plus tôt)
   // Qualité choisie dans le lecteur : largeur maximale, débit (encodeur matériel), finesse (encodeur logiciel).
   const [W, rate, crf] = { 1080: [1920, '6M', 21], 720: [1280, '3M', 23], 480: [854, '1400k', 25] }[q.get('q')] || [1920, '7M', 22];
   const copy = !q.get('q') && q.get('v') !== 'h264' && info?.video && COPY_OK.has(info.video.codec);
   const vf = `scale='min(${W},iw)':-2,format=yuv420p`;
   const vArgs = copy ? ['-c:v', 'copy', ...(info.video.codec === 'hevc' ? ['-tag:v', 'hvc1'] : [])]
     : HW_H264 ? ['-c:v', 'h264_videotoolbox', '-b:v', rate, '-vf', vf, '-g', '48']
-      : ['-c:v', 'libx264', '-preset', os.cpus().length <= 2 ? 'superfast' : 'veryfast', '-crf', String(crf), '-maxrate', rate, '-bufsize', rate, '-vf', vf, '-g', '48'];
-  const args = ['-hide_banner', '-loglevel', 'error', ...(t > 0 ? ['-ss', String(t)] : []), '-i', streamUrl(id, idx), '-map', '0:v:0', '-map', `0:a:${a}?`, ...vArgs, '-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-sn', '-dn', '-map_chapters', '-1', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
+      : ['-c:v', 'libx264', '-preset', os.cpus().length <= 2 ? 'superfast' : 'veryfast', '-bf', '0', '-crf', String(crf), '-maxrate', rate, '-bufsize', rate, '-vf', vf, '-g', '48']; // -bf 0 : pas d'images réordonnées, sinon l'image prend du retard sur le son
+  // Son et image doivent partir du même instant, sans trou au début : beaucoup de navigateurs jouent le son bout à bout
+  // sans tenir compte d'un trou d'horodatage. En copie, la vidéo ne peut partir que d'une image clé (souvent avant t) :
+  // on lit donc le son une seconde fois, depuis l'instant exact où la vidéo démarre. `base` = cet instant dans la source.
+  const start = info?.start || 0, url = streamUrl(id, idx), SR = 48000;
+  let base = t + start;
+  if (copy) { try { base = (await copyStart(id, idx, t)).dts; } catch {} }
+  const own = copy || ad !== 0;                       // le son a sa propre lecture du fichier
+  const aAbs = base - ad, aRel = aAbs - start;        // où le son doit commencer dans la source
+  const aArgs = info && !info.audio.length ? [] : ['-af', `aresample=${SR}:async=1:first_pts=${Math.round(aAbs * SR)}${ad ? `,asetpts=PTS+(${ad})/TB` : ''}`, '-c:a', 'aac', '-ac', '2', '-b:a', '192k'];
+  const args = ['-hide_banner', '-loglevel', 'error', '-copyts', ...(t > 0 ? ['-ss', t.toFixed(3)] : []), '-i', url, ...(own ? [...(aRel > 0 ? ['-ss', aRel.toFixed(6)] : []), '-i', url] : []),
+    '-map', '0:v:0', '-map', `${own ? 1 : 0}:a:${a}?`, ...vArgs, ...aArgs, '-sn', '-dn', '-map_chapters', '-1', '-output_ts_offset', (-base).toFixed(6), '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
   const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let sent = false, err = '';
   p.stderr.on('data', d => { if (err.length < 2000) err += d; });
@@ -347,6 +376,48 @@ async function profilesApi(req, res, { M, id, c, boss, acct }) {
   return json(res, { error: 'route inconnue' }, 404);
 }
 
+// ───────────────────────── calage automatique des sous-titres ─────────────────────────
+async function subVtt(id, idx, kind, ref) {
+  if (kind === 'u' && /^[a-z0-9]+$/.test(ref || '')) return fsp.readFile(path.join(SUBS, `${id}_${idx}_u${ref}.vtt`), 'utf8');
+  if (kind === 'f') {
+    const { f } = await fileOf(id, +ref), ext = path.extname(f.name).toLowerCase();
+    if (SUB_EXT.has(ext) && f.length <= 8 << 20) return toVtt(Buffer.from(await f.arrayBuffer()), ext);
+  }
+  if (kind === 'e' && Number.isInteger(+ref)) {
+    const cache = path.join(SUBS, `${id}_${idx}_e${+ref}.vtt`);
+    if (fs.existsSync(cache)) return fsp.readFile(cache, 'utf8');
+    await fileOf(id, idx);
+    return (await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', streamUrl(id, idx), '-map', `0:${+ref}`, '-f', 'webvtt', 'pipe:1'], { timeout: 240000 })).toString();
+  }
+  throw Object.assign(new Error('Sous-titres introuvables.'), { status: 404 });
+}
+const speechCache = new Map();
+let syncQueue = Promise.resolve();
+function subSync(id, idx, kind, ref, audio) {
+  // une analyse à la fois : elle décode 45 minutes de son
+  const job = syncQueue.then(async () => {
+    const unsure = () => Object.assign(new Error('Calage automatique impossible : je ne retrouve pas assez nettement les dialogues dans le son (film très musical, ou sous-titres d\'une autre version du film). Règle-les avec − et +.'), { status: 422 });
+    const cues = parseCues(await subVtt(id, idx, kind, ref).catch(e => { throw e.status ? e : Object.assign(new Error('Sous-titres introuvables.'), { status: 404 }); }));
+    if (cues.length < 20) throw unsure();
+    await fileOf(id, idx);
+    const info = await probe(id, idx), key = `${id}:${idx}:${audio}`, file = path.join(SUBS, `${id}_${idx}_voix${audio}.bin`);
+    if (!info.audio[audio]) throw Object.assign(new Error('Ce fichier n\'a pas de son à analyser.'), { status: 422 });
+    let sp = speechCache.get(key);
+    if (!sp) {
+      try { const b = await fsp.readFile(file); sp = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + (b.length & ~3))); } catch {}
+      if (!sp) { sp = await speechTrack(streamUrl(id, idx), { audio, channels: info.audio[audio].channels }); fsp.writeFile(file, Buffer.from(sp.buffer, sp.byteOffset, sp.byteLength)).catch(() => {}); }
+      if (speechCache.size >= 3) speechCache.delete(speechCache.keys().next().value);
+      speechCache.set(key, sp);
+    }
+    const r = align(cues, sp);
+    if (!r || r.z < 5 || r.margin < 1.4) throw unsure();
+    const shift = Math.round(r.shift * 10) / 10;
+    return { shift: r.ratio === 1 && Math.abs(r.shift) < 0.15 ? 0 : shift, scale: r.ratio === 1 ? 1 : +r.ratio.toFixed(6) };
+  });
+  syncQueue = job.catch(() => {});
+  return job;
+}
+
 async function api(req, res, url) {
   const seg = url.pathname.split('/').filter(Boolean).slice(1); // sans "api"
   const q = url.searchParams, M = req.method;
@@ -423,9 +494,8 @@ async function api(req, res, url) {
     const t = Math.max(0, +q.get('t') || 0);
     if (!HAS_FFMPEG || t === 0) return json(res, { t });
     try {
-      const out = (await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-read_intervals', `${t}%+#1`, '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', streamUrl(id, idx)], { timeout: 25000 })).toString();
-      const k = parseFloat(out.split('\n')[0]);
-      return json(res, { t: isFinite(k) && k >= 0 && k <= t + 1 ? k : t });
+      const info = await probe(id, idx), k = (await copyStart(id, idx, t)).dts - (info.start || 0) - (info.audio.length ? AAC_LEAD : 0);
+      return json(res, { t: k <= t + 1 ? Math.max(0, k) : t });
     } catch { return json(res, { t }); }
   }
   if (a === 'progress' && M === 'POST') {
@@ -439,6 +509,11 @@ async function api(req, res, url) {
     if (!entry.paused && entry.files) wantThumb(id, idx);
     res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store' });
     return res.end(placeholder(entry.rawName || id));
+  }
+  if (a === 'subsync' && M === 'GET') {
+    if (!HAS_FFMPEG) return json(res, { error: 'Le calage automatique demande ffmpeg.' }, 501);
+    try { return json(res, await subSync(id, idx, d, e2, Math.max(0, +q.get('a') || 0))); }
+    catch (err) { return json(res, { error: err.status ? err.message : 'Calage automatique impossible pour l\'instant : le son du film n\'a pas pu être lu (fichier pas assez téléchargé ?). Règle les sous-titres avec − et +.' }, err.status || 500); }
   }
   if (a === 'subs') {
     if (M === 'POST') {

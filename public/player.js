@@ -50,9 +50,51 @@ function dur() {
   return S.dur || (isFinite(d) ? S.offset + d : 0);
 }
 
+// ───────── synchro : réglages gardés par fichier, dans ce navigateur ─────────
+// ad = retard du son en ms (négatif = son plus tôt) ; par sous-titre : [décalage en s, facteur de vitesse]
+const syncAll = () => { try { return JSON.parse(localStorage.getItem('vf-sync')) || {}; } catch { return {}; } };
+const syncOf = s => syncAll()[`${s.id}:${s.idx}`] || {};
+function syncSave() {
+  const s = S, all = syncAll(), k = `${s.id}:${s.idx}`, o = all[k] || {};
+  delete all[k];
+  if (s.ad) o.ad = s.ad; else delete o.ad;
+  if (s.subKey) { if (s.subShift || s.subScale !== 1) (o.subs ||= {})[s.subKey] = [s.subShift, s.subScale]; else if (o.subs) delete o.subs[s.subKey]; }
+  if (o.subs && !Object.keys(o.subs).length) delete o.subs;
+  if (Object.keys(o).length) all[k] = o; // remis en dernier : les plus anciens partent d'abord
+  const keys = Object.keys(all); for (const x of keys.slice(0, Math.max(0, keys.length - 200))) delete all[x];
+  try { localStorage.setItem('vf-sync', JSON.stringify(all)); } catch {}
+}
+const fmtShift = x => (x ? `${x > 0 ? '+' : '−'}${Math.abs(x).toFixed(1).replace('.', ',')} s` : '0 s');
+const fmtAd = x => (x ? `${x > 0 ? '+' : '−'}${Math.abs(x)} ms` : '0 ms');
+function shiftSubs(by) {
+  const s = S; if (!s.subKey) return toast('Choisis d\'abord des sous-titres.');
+  s.subShift = Math.max(-600, Math.min(600, Math.round((s.subShift + by) * 10) / 10)); syncSave();
+  if (s.panel === 'subs') panel('subs', true); else toast(`Sous-titres : ${fmtShift(s.subShift)}`);
+}
+// Le son se règle côté serveur : le flux repart au même endroit avec le son décalé, une fois les clics terminés.
+function shiftAudio(by) {
+  const s = S;
+  if (!store.lib.ffmpeg) return toast(WEB ? 'Le site web ne peut pas décaler le son. La version serveur de VALFLIX le fait.' : 'Décaler le son demande ffmpeg sur cet ordinateur.');
+  s.ad = by === 0 ? 0 : Math.max(-10000, Math.min(10000, s.ad + by)); syncSave();
+  if (s.panel === 'subs') panel('subs', true); else toast(`Son : ${fmtAd(s.ad)}`);
+  clearTimeout(s.adTimer);
+  s.adTimer = setTimeout(() => { if (S !== s || !s.info) return; s.retries = 0; pickMode(); start(s.lastT, !V().paused); }, 700);
+}
+async function autoSync() {
+  const s = S; if (!s.subKey || s.syncing) return;
+  s.syncing = true; if (s.panel === 'subs') panel('subs', true);
+  try {
+    const r = await call('GET', `/api/subsync/${s.id}/${s.idx}/${s.subKey}?a=${s.audio}`);
+    if (S !== s) return;
+    s.subShift = r.shift; s.subScale = r.scale || 1; syncSave();
+    toast(r.shift || s.subScale !== 1 ? `Sous-titres recalés sur les dialogues : ${fmtShift(r.shift)}${s.subScale !== 1 ? ', vitesse corrigée' : ''}.` : 'Ces sous-titres sont déjà calés sur les dialogues.');
+  } catch (e) { if (S === s) toast(e.message); }
+  finally { if (S === s) { s.syncing = false; if (s.panel === 'subs') panel('subs', true); } }
+}
+
 export async function openPlayer(id, idx, { onClose, onNav } = {}) {
   if (S) teardown();
-  const s = S = { id, idx, onClose, onNav, mode: 'direct', offset: 0, dur: 0, audio: 0, q: 0, h264: false, rate: 1, seq: 0, subSeq: 0, cues: [], subKey: null, subShift: 0, panel: null, drag: false, lastT: 0, lastSave: 0, retries: 0, pending: null, raf: 0, idleTimer: 0 };
+  const s = S = { id, idx, onClose, onNav, mode: 'direct', offset: 0, dur: 0, audio: 0, q: 0, h264: false, rate: 1, seq: 0, subSeq: 0, cues: [], subKey: null, subShift: 0, subScale: 1, ad: 0, adTimer: 0, syncing: false, panel: null, drag: false, lastT: 0, lastSave: 0, retries: 0, pending: null, raf: 0, idleTimer: 0 };
   root.innerHTML = shell(); root.hidden = false; root.classList.remove('idle');
   document.body.classList.add('locked');
   bind(); load$('Préparation de la lecture…');
@@ -71,6 +113,7 @@ export async function openPlayer(id, idx, { onClose, onNav } = {}) {
   if (am && am.n !== 0 && store.lib.ffmpeg) s.audio = am.n;
   const pq = +localStorage.getItem('vf-quality') || 0;
   if (pq && qualities(info).some(x => x.q === pq)) s.q = pq;
+  if (store.lib.ffmpeg && !WEB) s.ad = Math.round(+syncOf(s).ad || 0);
   pickMode();
   const resume = info.resume > 10 && (!s.dur || info.resume < s.dur * 0.95) ? info.resume : 0;
   start(resume);
@@ -87,7 +130,7 @@ function qualities(info) {
   return !store.lib.ffmpeg || !w ? [] : QUALITIES.filter(x => x[1] < w - 16).map(x => ({ q: x[0], label: x[2], hint: x[3] }));
 }
 const origLabel = info => { const v = info.video; if (!v?.width) return ''; const p = v.width >= 3800 ? '4K' : v.width >= 2500 ? '1440p' : v.width >= 1900 ? '1080p' : v.width >= 1260 ? '720p' : v.height + 'p'; return p; };
-function pickMode() { const s = S; s.mode = s.info.mode === 'direct' && s.audio === 0 && !s.q && !s.triedConvert ? 'direct' : 'convert'; }
+function pickMode() { const s = S; s.mode = s.info.mode === 'direct' && s.audio === 0 && !s.q && !s.ad && !s.triedConvert ? 'direct' : 'convert'; }
 function setQuality(q) {
   const s = S; if (q === s.q) return;
   if (q) localStorage.setItem('vf-quality', q); else localStorage.removeItem('vf-quality');
@@ -107,7 +150,7 @@ async function start(T, autoplay = true) {
     if (s.info.copy && !s.h264 && !s.q && T > 0) { try { k = (await call('GET', `/api/keyframe/${s.id}/${s.idx}?t=${T.toFixed(3)}`)).t; } catch {} }
     if (S !== s || s.seq !== seq) return;
     s.offset = k; s.pending = null;
-    v.src = `/api/video/${s.id}/${s.idx}?t=${k.toFixed(3)}&a=${s.audio}${s.q ? '&q=' + s.q : s.h264 ? '&v=h264' : ''}`;
+    v.src = `/api/video/${s.id}/${s.idx}?t=${T.toFixed(3)}&a=${s.audio}${s.ad ? '&ad=' + s.ad : ''}${s.q ? '&q=' + s.q : s.h264 ? '&v=h264' : ''}`;
   }
   v.playbackRate = s.rate;
   // Si le navigateur refuse le démarrage automatique, on montre le bouton lecture.
@@ -143,7 +186,7 @@ function tick() {
   const txt = `${clock(s.drag ? s.dragT : t)} / ${clock(d)}`;
   const ck = $('.pl-clock', root); if (ck.textContent !== txt) ck.textContent = txt;
   // sous-titres
-  const st = t - s.subShift; let line = '';
+  const st = (t - s.subShift) / s.subScale; let line = '';
   if (s.cues.length) for (const c of s.cues) { if (c.s > st) break; if (st < c.e) line += (line ? '\n' : '') + c.t; }
   const sub = $('.pl-subs', root); if (sub.textContent !== line) sub.textContent = line;
   // message de chargement : état du torrent
@@ -206,6 +249,7 @@ function parseVtt(text) {
 async function setSub(key, label, quiet) {
   const s = S, seq = ++s.subSeq;
   s.subKey = key; s.cues = []; $('.pl-subs', root).textContent = '';
+  const sv = key && syncOf(s).subs?.[key]; s.subShift = +sv?.[0] || 0; s.subScale = +sv?.[1] || 1;
   $('[data-a=subs]', root).classList.toggle('on', !!key);
   if (!quiet) { if (key) localStorage.setItem('vf-sub', label); else localStorage.removeItem('vf-sub'); }
   if (!key) return;
@@ -249,11 +293,14 @@ function panel(name, keep) {
   $$('.pl-right .pb', root).forEach(b => b.setAttribute('aria-expanded', b.dataset.a === name));
   if (!name) return wake();
   if (name === 'subs') {
-    const audio = s.info.audio.length ? s.info.audio : [{ n: 0, label: 'Piste d\'origine' }];
-    const shift = s.subShift ? `${s.subShift > 0 ? '+' : '−'}${Math.abs(s.subShift).toFixed(1).replace('.', ',')} s` : '0 s';
+    const audio = s.info.audio.length ? s.info.audio : [{ n: 0, label: 'Piste d\'origine' }], can = !!store.lib.ffmpeg && !WEB;
     el.innerHTML = `<div class="pp-cols"><div class="pp-col"><h4>Audio</h4>${audio.map(a => `<button class="pp-item${a.n === s.audio ? ' sel' : ''}" data-audio="${a.n}">${esc(a.label)}</button>`).join('')}</div>
       <div class="pp-col"><h4>Sous-titres</h4><button class="pp-item${!s.subKey ? ' sel' : ''}" data-sub="">Désactivés</button>${s.info.subs.map(x => `<button class="pp-item${x.key === s.subKey ? ' sel' : ''}" data-sub="${esc(x.key)}" data-label="${esc(x.label)}">${esc(x.label)}<small>${esc(x.source)}</small></button>`).join('')}</div></div>
-      <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span><div class="sync" title="Avance ou retarde les sous-titres">Décalage <button data-shift="-0.5" aria-label="Avancer les sous-titres d'une demi-seconde">−</button><output>${shift}</output><button data-shift="0.5" aria-label="Retarder les sous-titres d'une demi-seconde">+</button></div></div>`;
+      <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span></div>
+      <div class="pp-sync"><h4>Synchronisation</h4>
+        <div class="sync-row"><b>Son</b><div class="sync"><button data-ad="-50" aria-label="Avancer le son de 50 millisecondes"${can ? '' : ' disabled'}>−</button><output>${fmtAd(s.ad)}</output><button data-ad="50" aria-label="Retarder le son de 50 millisecondes"${can ? '' : ' disabled'}>+</button></div><span>${can ? 'Le son arrive avant l\'image : appuie sur +. Après l\'image : sur −.' : 'Réglage du son : seulement dans la version serveur.'}</span>${s.ad ? '<button class="sync-link" data-ad="0">Remettre à zéro</button>' : ''}</div>
+        <div class="sync-row"><b>Sous-titres</b><div class="sync"><button data-shift="-0.1" aria-label="Avancer les sous-titres d'un dixième de seconde"${s.subKey ? '' : ' disabled'}>−</button><output>${fmtShift(s.subShift)}</output><button data-shift="0.1" aria-label="Retarder les sous-titres d'un dixième de seconde"${s.subKey ? '' : ' disabled'}>+</button></div><span>${s.subKey ? 'Le texte arrive avant la voix : appuie sur +. Maj + clic : une seconde.' : 'Choisis des sous-titres pour les régler.'}</span>${s.subKey && can ? `<button class="sync-link" data-a="autosync"${s.syncing ? ' disabled' : ''}>${s.syncing ? 'Analyse des dialogues…' : 'Caler automatiquement'}</button>` : ''}${s.subKey && (s.subShift || s.subScale !== 1) ? '<button class="sync-link" data-shift="0">Remettre à zéro</button>' : ''}</div>
+      </div>`;
   } else if (name === 'quality') {
     const list = qualities(s.info), o = origLabel(s.info);
     const note = WEB ? 'Le site web lit le fichier tel quel. Le choix de qualité se fait dans la version ordinateur de VALFLIX.' : !store.lib.ffmpeg ? 'Changer de qualité demande ffmpeg sur cet ordinateur.' : !list.length ? 'Ce fichier est déjà dans une petite taille : rien de plus léger à proposer.' : 'Une qualité plus basse demande moins de débit : utile sur une connexion lente ou à distance.';
@@ -311,7 +358,7 @@ function bindRoot() {
   root.addEventListener('click', e => {
     const v = V();
     const s = S; if (!s) return;
-    const b = e.target.closest('[data-a],[data-sub],[data-audio],[data-rate],[data-ep],[data-shift],[data-q]');
+    const b = e.target.closest('[data-a],[data-sub],[data-audio],[data-rate],[data-ep],[data-shift],[data-ad],[data-q]');
     if (!b) {
       if (s.panel && !e.target.closest('.pl-panel')) return panel(null);
       if (e.target.matches('video, .pl-ui, .pl-top, .pl-subs, .pl-load, .pl-bottom')) toggle();
@@ -323,7 +370,8 @@ function bindRoot() {
     if ('q' in d) return setQuality(+d.q);
     if (d.rate) { s.rate = +d.rate; V().playbackRate = s.rate; return panel('speed', true); }
     if (d.ep) { if (+d.ep !== s.idx) s.onNav?.(+d.ep); return panel(null); }
-    if (d.shift) { s.subShift = Math.round((s.subShift + +d.shift) * 10) / 10; return panel('subs', true); }
+    if (d.shift) { if (+d.shift === 0) { s.subShift = 0; s.subScale = 1; syncSave(); return panel('subs', true); } return shiftSubs(+d.shift * (e.shiftKey ? 10 : 1)); }
+    if (d.ad) return shiftAudio(+d.ad);
     switch (d.a) {
       case 'close': return close();
       case 'toggle': return toggle();
@@ -333,6 +381,7 @@ function bindRoot() {
       case 'next': return s.info?.next && s.onNav?.(s.info.next.idx);
       case 'full': return toggleFull();
       case 'retry': s.retries = 0; s.h264 = false; if (!s.info) return openPlayer(s.id, s.idx, { onClose: s.onClose, onNav: s.onNav }); return start(s.lastT);
+      case 'autosync': return autoSync();
       case 'subs': case 'speed': case 'eps': case 'quality': return s.info && panel(d.a);
     }
   });
@@ -363,6 +412,10 @@ document.addEventListener('keydown', e => {
     case 'm': case 'M': v.muted = !v.muted; break;
     case 'f': case 'F': toggleFull(); break;
     case 'c': case 'C': if (S.info) { if (S.subKey) setSub(null, ''); else if (S.info.subs[0]) setSub(S.info.subs[0].key, S.info.subs[0].label); } break;
+    case 'g': case 'G': if (S.info) shiftSubs(-0.1); break;
+    case 'h': case 'H': if (S.info) shiftSubs(0.1); break;
+    case 'b': case 'B': if (S.info) shiftAudio(-50); break;
+    case 'n': case 'N': if (S.info) shiftAudio(50); break;
     case 'Escape': if (S.panel) panel(null); else if (!fullEl()) close(); break;
     default: done = false;
   }

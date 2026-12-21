@@ -49,7 +49,16 @@ Supprimer un titre dans l'appli efface aussi ses fichiers.
 
 ## Sous-titres
 
-Dans le lecteur, bouton sous-titres : pistes du torrent, pistes intégrées au fichier, ou import d'un fichier .srt, .vtt ou .ass (on peut aussi le glisser sur la vidéo). Le décalage se règle par pas d'une demi-seconde.
+Dans le lecteur, bouton sous-titres : pistes du torrent, pistes intégrées au fichier, ou import d'un fichier .srt, .vtt ou .ass (on peut aussi le glisser sur la vidéo).
+
+## Synchronisation du son et des sous-titres
+
+Le serveur aligne le son sur l'image à chaque lancement, reprise ou avance rapide. Si un fichier reste décalé, le panneau des sous-titres du lecteur a un bloc « Synchronisation » :
+
+- **Son** : − et + par pas de 50 ms (+ quand le son arrive avant l'image). Le flux repart au même endroit avec le son décalé.
+- **Sous-titres** : − et + par pas de 0,1 s (Maj + clic : 1 s), ou « Caler automatiquement » : le serveur écoute les dialogues des 45 premières minutes et place les sous-titres dessus, y compris quand ils viennent d'une version à 25 images par seconde. S'il n'est pas assez sûr du résultat, il ne touche à rien et le dit.
+
+Les réglages sont gardés par film, dans le navigateur de l'appareil. Le réglage du son et le calage automatique demandent la version serveur (ffmpeg).
 
 ## Affiches et résumés
 
@@ -57,7 +66,7 @@ Facultatif : une clé gratuite de themoviedb.org, à coller dans le menu du prof
 
 ## Raccourcis du lecteur
 
-Espace ou K : pause · ← → : 10 secondes · ↑ ↓ : volume · M : muet · F : plein écran · C : sous-titres · Échap : retour
+Espace ou K : pause · ← → : 10 secondes · ↑ ↓ : volume · M : muet · F : plein écran · C : sous-titres · G H : sous-titres plus tôt, plus tard · B N : son plus tôt, plus tard · Échap : retour
 
 ## Installer sur un serveur
 

@@ -386,3 +386,16 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .btn.danger { color: #ff6b70; }
 .row-end .grow { flex: 1; }
 @media (max-width: 599px) { .who-list { gap: 5vw; max-width: 92vw; } .who-p { width: 28vw; } .pf-head { flex-direction: column; align-items: center; } .pf-fields { width: 100%; } .dialog .row-end { flex-wrap: wrap; } }
+
+/* ───────── lecteur : synchronisation du son et des sous-titres ───────── */
+.pp-sync { border-top: 1px solid #404040; padding: 14px 28px 18px; font-size: 14px; }
+.pp-sync h4 { margin: 0 0 10px; }
+.sync-row { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 6px 0; }
+.sync-row > b { width: 86px; font-weight: 500; }
+.sync-row .sync { margin-left: 0; }
+.sync-row > span { color: #8c8c8c; font-size: 13px; flex: 1 1 220px; min-width: 0; }
+.sync button:disabled { opacity: .35; cursor: default; }
+.sync-link { color: #fff; text-decoration: underline; text-underline-offset: 3px; font-size: 13px; white-space: nowrap; }
+.sync-link:hover { color: #b3b3b3; }
+.sync-link:disabled { color: #8c8c8c; text-decoration: none; cursor: default; }
+@media (max-width: 760px) { .pp-sync { padding: 12px 18px 14px; } .sync-row > span { flex-basis: 100%; order: 5; } }
