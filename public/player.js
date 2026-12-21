@@ -33,6 +33,7 @@ const shell = () => `
           <button class="pb" data-a="next" aria-label="Épisode suivant" hidden>${I.next}</button>
           <button class="pb" data-a="eps" aria-label="Épisodes" hidden>${I.eps}</button>
           <button class="pb" data-a="subs" aria-label="Audio et sous-titres">${I.subs}</button>
+          <button class="pb" data-a="quality" aria-label="Qualité de l'image">${I.quality}</button>
           <button class="pb opt" data-a="speed" aria-label="Vitesse de lecture">${I.speed}</button>
           <button class="pb" data-a="full" aria-label="Plein écran">${I.full}</button>
         </div>
@@ -51,7 +52,7 @@ function dur() {
 
 export async function openPlayer(id, idx, { onClose, onNav } = {}) {
   if (S) teardown();
-  const s = S = { id, idx, onClose, onNav, mode: 'direct', offset: 0, dur: 0, audio: 0, h264: false, rate: 1, seq: 0, subSeq: 0, cues: [], subKey: null, subShift: 0, panel: null, drag: false, lastT: 0, lastSave: 0, retries: 0, pending: null, raf: 0, idleTimer: 0 };
+  const s = S = { id, idx, onClose, onNav, mode: 'direct', offset: 0, dur: 0, audio: 0, q: 0, h264: false, rate: 1, seq: 0, subSeq: 0, cues: [], subKey: null, subShift: 0, panel: null, drag: false, lastT: 0, lastSave: 0, retries: 0, pending: null, raf: 0, idleTimer: 0 };
   root.innerHTML = shell(); root.hidden = false; root.classList.remove('idle');
   document.body.classList.add('locked');
   bind(); load$('Préparation de la lecture…');
@@ -67,13 +68,31 @@ export async function openPlayer(id, idx, { onClose, onNav } = {}) {
   $('[data-a=next]', root).hidden = !info.next;
   $('[data-a=eps]', root).hidden = !info.episodes.length;
   const pa = localStorage.getItem('vf-audio'), am = pa && info.audio.find(a => a.label.split(' · ')[0] === pa);
-  if (am && am.n !== 0 && store.lib.ffmpeg) { s.audio = am.n; s.mode = 'convert'; }
+  if (am && am.n !== 0 && store.lib.ffmpeg) s.audio = am.n;
+  const pq = +localStorage.getItem('vf-quality') || 0;
+  if (pq && qualities(info).some(x => x.q === pq)) s.q = pq;
+  pickMode();
   const resume = info.resume > 10 && (!s.dur || info.resume < s.dur * 0.95) ? info.resume : 0;
   start(resume);
   const pref = localStorage.getItem('vf-sub');
   const match = pref && info.subs.find(x => x.label.toLowerCase() === pref.toLowerCase());
   if (match) setSub(match.key, match.label, true);
   wake();
+}
+
+// Hauteurs proposées : seulement celles en dessous de la taille d'origine, et seulement si l'ordinateur sait convertir.
+const QUALITIES = [[1080, 1920, '1080p', 'Full HD'], [720, 1280, '720p', 'HD, plus léger'], [480, 854, '480p', 'Connexion lente']];
+function qualities(info) {
+  const w = info.video?.width || 0;
+  return !store.lib.ffmpeg || !w ? [] : QUALITIES.filter(x => x[1] < w - 16).map(x => ({ q: x[0], label: x[2], hint: x[3] }));
+}
+const origLabel = info => { const v = info.video; if (!v?.width) return ''; const p = v.width >= 3800 ? '4K' : v.width >= 2500 ? '1440p' : v.width >= 1900 ? '1080p' : v.width >= 1260 ? '720p' : v.height + 'p'; return p; };
+function pickMode() { const s = S; s.mode = s.info.mode === 'direct' && s.audio === 0 && !s.q && !s.triedConvert ? 'direct' : 'convert'; }
+function setQuality(q) {
+  const s = S; if (q === s.q) return;
+  if (q) localStorage.setItem('vf-quality', q); else localStorage.removeItem('vf-quality');
+  s.q = q; s.retries = 0; pickMode();
+  start(s.lastT, !V().paused); panel('quality', true);
 }
 
 async function start(T, autoplay = true) {
@@ -85,10 +104,10 @@ async function start(T, autoplay = true) {
     if (T > 0) v.addEventListener('loadedmetadata', () => { if (S === s && s.seq === seq) { v.currentTime = T; s.pending = null; } }, { once: true });
   } else {
     let k = T; s.pending = T;
-    if (s.info.copy && !s.h264 && T > 0) { try { k = (await call('GET', `/api/keyframe/${s.id}/${s.idx}?t=${T.toFixed(3)}`)).t; } catch {} }
+    if (s.info.copy && !s.h264 && !s.q && T > 0) { try { k = (await call('GET', `/api/keyframe/${s.id}/${s.idx}?t=${T.toFixed(3)}`)).t; } catch {} }
     if (S !== s || s.seq !== seq) return;
     s.offset = k; s.pending = null;
-    v.src = `/api/video/${s.id}/${s.idx}?t=${k.toFixed(3)}&a=${s.audio}${s.h264 ? '&v=h264' : ''}`;
+    v.src = `/api/video/${s.id}/${s.idx}?t=${k.toFixed(3)}&a=${s.audio}${s.q ? '&q=' + s.q : s.h264 ? '&v=h264' : ''}`;
   }
   v.playbackRate = s.rate;
   // Si le navigateur refuse le démarrage automatique, on montre le bouton lecture.
@@ -216,7 +235,9 @@ async function importSub(file) {
   } catch (e) { toast(e.message); }
 }
 export function playerDrop(file) { importSub(file); }
-const subPicker = Object.assign(document.createElement('input'), { type: 'file', accept: '.srt,.vtt,.ass,.ssa' });
+const subPicker = Object.assign(document.createElement('input'), { type: 'file', id: 'vf-subfile', className: 'file-hidden', accept: '.srt,.vtt,.ass,.ssa,text/plain,text/vtt', tabIndex: -1 });
+subPicker.setAttribute('aria-hidden', 'true');
+document.body.append(subPicker);
 subPicker.addEventListener('change', () => { if (subPicker.files[0] && S) importSub(subPicker.files[0]); subPicker.value = ''; });
 
 // ───────── panneaux ─────────
@@ -232,7 +253,11 @@ function panel(name, keep) {
     const shift = s.subShift ? `${s.subShift > 0 ? '+' : '−'}${Math.abs(s.subShift).toFixed(1).replace('.', ',')} s` : '0 s';
     el.innerHTML = `<div class="pp-cols"><div class="pp-col"><h4>Audio</h4>${audio.map(a => `<button class="pp-item${a.n === s.audio ? ' sel' : ''}" data-audio="${a.n}">${esc(a.label)}</button>`).join('')}</div>
       <div class="pp-col"><h4>Sous-titres</h4><button class="pp-item${!s.subKey ? ' sel' : ''}" data-sub="">Désactivés</button>${s.info.subs.map(x => `<button class="pp-item${x.key === s.subKey ? ' sel' : ''}" data-sub="${esc(x.key)}" data-label="${esc(x.label)}">${esc(x.label)}<small>${esc(x.source)}</small></button>`).join('')}</div></div>
-      <div class="pp-foot"><button class="btn ghost" data-a="import">Importer un fichier de sous-titres</button><div class="sync" title="Avance ou retarde les sous-titres">Décalage <button data-shift="-0.5" aria-label="Avancer les sous-titres d'une demi-seconde">−</button><output>${shift}</output><button data-shift="0.5" aria-label="Retarder les sous-titres d'une demi-seconde">+</button></div></div>`;
+      <div class="pp-foot"><label class="btn ghost" for="vf-subfile" role="button" tabindex="0" data-import>Importer un fichier de sous-titres</label><span class="pp-tip">ou glisse le fichier sur la vidéo</span><div class="sync" title="Avance ou retarde les sous-titres">Décalage <button data-shift="-0.5" aria-label="Avancer les sous-titres d'une demi-seconde">−</button><output>${shift}</output><button data-shift="0.5" aria-label="Retarder les sous-titres d'une demi-seconde">+</button></div></div>`;
+  } else if (name === 'quality') {
+    const list = qualities(s.info), o = origLabel(s.info);
+    const note = WEB ? 'Le site web lit le fichier tel quel. Le choix de qualité se fait dans la version ordinateur de VALFLIX.' : !store.lib.ffmpeg ? 'Changer de qualité demande ffmpeg sur cet ordinateur.' : !list.length ? 'Ce fichier est déjà dans une petite taille : rien de plus léger à proposer.' : 'Une qualité plus basse demande moins de débit : utile sur une connexion lente ou à distance.';
+    el.innerHTML = `<div class="pp-quality"><h4>Qualité</h4><button class="pp-item${!s.q ? ' sel' : ''}" data-q="0">Originale${o ? ` (${o})` : ''}<small>la meilleure</small></button>${list.map(x => `<button class="pp-item${x.q === s.q ? ' sel' : ''}" data-q="${x.q}">${x.label}<small>${x.hint}</small></button>`).join('')}<p>${note}</p></div>`;
   } else if (name === 'speed') {
     el.innerHTML = `<div class="pp-speed"><h4>Vitesse de lecture</h4><div class="speeds">${SPEEDS.map(x => `<button class="${x === s.rate ? 'sel' : ''}" data-rate="${x}"><i></i>${x === 1 ? '1x (Normale)' : String(x).replace('.', ',') + 'x'}</button>`).join('')}</div></div>`;
   } else if (name === 'eps') {
@@ -245,7 +270,7 @@ function setAudio(n) {
   const s = S; if (n === s.audio) return;
   if (!store.lib.ffmpeg) return toast(WEB ? 'Le site web ne peut pas changer de piste audio. La version ordinateur de VALFLIX le fait.' : 'Changer de piste audio demande ffmpeg sur cet ordinateur.');
   const lab = s.info.audio.find(a => a.n === n)?.label; if (lab) localStorage.setItem('vf-audio', lab.split(' · ')[0]);
-  s.audio = n; s.mode = n === 0 && s.info.mode === 'direct' ? 'direct' : 'convert';
+  s.audio = n; pickMode();
   start(s.lastT, true); panel('subs', true);
 }
 
@@ -265,7 +290,7 @@ function bind() {
   v.addEventListener('error', () => {
     const s = S; if (!s || !v.getAttribute('src')) return;
     if (s.mode === 'direct' && store.lib.ffmpeg && !s.triedConvert) { s.triedConvert = true; s.mode = 'convert'; return start(s.lastT); }
-    if (s.mode === 'convert' && !s.h264 && s.info?.copy) { s.h264 = true; return start(s.lastT); }
+    if (s.mode === 'convert' && !s.h264 && !s.q && s.info?.copy) { s.h264 = true; return start(s.lastT); }
     if (s.retries++ < 2) return setTimeout(() => { if (S === s) start(s.lastT); }, 1500);
     fail(WEB ? 'Ce fichier ne se lit pas dans un navigateur, ou plus aucune source ne l\'envoie. Les .mp4 et .webm passent ; un .mkv ou un son AC3/DTS demande la version ordinateur de VALFLIX.' : store.lib.ffmpeg ? 'La vidéo n\'arrive pas. Le torrent n\'a peut-être plus de source, ou le fichier est abîmé.' : 'Ce format demande ffmpeg, qui n\'est pas installé sur cet ordinateur. Les fichiers .mp4 et .webm se lisent sans lui.');
   });
@@ -286,7 +311,7 @@ function bindRoot() {
   root.addEventListener('click', e => {
     const v = V();
     const s = S; if (!s) return;
-    const b = e.target.closest('[data-a],[data-sub],[data-audio],[data-rate],[data-ep],[data-shift]');
+    const b = e.target.closest('[data-a],[data-sub],[data-audio],[data-rate],[data-ep],[data-shift],[data-q]');
     if (!b) {
       if (s.panel && !e.target.closest('.pl-panel')) return panel(null);
       if (e.target.matches('video, .pl-ui, .pl-top, .pl-subs, .pl-load, .pl-bottom')) toggle();
@@ -295,6 +320,7 @@ function bindRoot() {
     const d = b.dataset;
     if ('sub' in d) { setSub(d.sub || null, d.label || ''); return panel('subs', true); }
     if ('audio' in d) return setAudio(+d.audio);
+    if ('q' in d) return setQuality(+d.q);
     if (d.rate) { s.rate = +d.rate; V().playbackRate = s.rate; return panel('speed', true); }
     if (d.ep) { if (+d.ep !== s.idx) s.onNav?.(+d.ep); return panel(null); }
     if (d.shift) { s.subShift = Math.round((s.subShift + +d.shift) * 10) / 10; return panel('subs', true); }
@@ -306,11 +332,11 @@ function bindRoot() {
       case 'mute': v.muted = !v.muted; if (!v.muted && v.volume === 0) v.volume = 0.5; return;
       case 'next': return s.info?.next && s.onNav?.(s.info.next.idx);
       case 'full': return toggleFull();
-      case 'import': return subPicker.click();
       case 'retry': s.retries = 0; s.h264 = false; if (!s.info) return openPlayer(s.id, s.idx, { onClose: s.onClose, onNav: s.onNav }); return start(s.lastT);
-      case 'subs': case 'speed': case 'eps': return s.info && panel(d.a);
+      case 'subs': case 'speed': case 'eps': case 'quality': return s.info && panel(d.a);
     }
   });
+  root.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-import]')) { e.preventDefault(); e.stopPropagation(); subPicker.click(); } });
   root.addEventListener('dblclick', e => { if (S && e.target.matches('video, .pl-ui, .pl-top, .pl-subs')) toggleFull(); });
 }
 function bindTimeline() {

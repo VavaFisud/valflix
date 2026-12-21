@@ -248,10 +248,13 @@ async function serveVideo(req, res, id, idx, q) {
   await fileOf(id, idx);
   const info = await probe(id, idx).catch(() => null);
   const t = Math.max(0, +q.get('t') || 0), a = Math.max(0, +q.get('a') || 0);
-  const copy = q.get('v') !== 'h264' && info?.video && COPY_OK.has(info.video.codec);
+  // Qualité choisie dans le lecteur : largeur maximale, débit (encodeur matériel), finesse (encodeur logiciel).
+  const [W, rate, crf] = { 1080: [1920, '6M', 21], 720: [1280, '3M', 23], 480: [854, '1400k', 25] }[q.get('q')] || [1920, '7M', 22];
+  const copy = !q.get('q') && q.get('v') !== 'h264' && info?.video && COPY_OK.has(info.video.codec);
+  const vf = `scale='min(${W},iw)':-2,format=yuv420p`;
   const vArgs = copy ? ['-c:v', 'copy', ...(info.video.codec === 'hevc' ? ['-tag:v', 'hvc1'] : [])]
-    : HW_H264 ? ['-c:v', 'h264_videotoolbox', '-b:v', '7M', '-vf', "scale='min(1920,iw)':-2,format=yuv420p", '-g', '48']
-      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-vf', "scale='min(1920,iw)':-2,format=yuv420p", '-g', '48'];
+    : HW_H264 ? ['-c:v', 'h264_videotoolbox', '-b:v', rate, '-vf', vf, '-g', '48']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-maxrate', rate, '-bufsize', rate, '-vf', vf, '-g', '48'];
   const args = ['-hide_banner', '-loglevel', 'error', ...(t > 0 ? ['-ss', String(t)] : []), '-i', streamUrl(id, idx), '-map', '0:v:0', '-map', `0:a:${a}?`, ...vArgs, '-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-sn', '-dn', '-map_chapters', '-1', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
   const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let sent = false, err = '';
@@ -307,7 +310,7 @@ async function api(req, res, url) {
     const direct = !HAS_FFMPEG || (DIRECT_EXT.has(ext) && (!info || ((!info.video || V_OK.has(info.video.codec)) && (!info.audio.length || A_OK.has(info.audio[0].codec)))));
     const s = summary(entry); const pos = s.files.findIndex(f => f.idx === idx);
     return json(res, {
-      mode: direct ? 'direct' : 'convert', copy: !!(info?.video && COPY_OK.has(info.video.codec)), duration: info?.duration || 0,
+      mode: direct ? 'direct' : 'convert', video: info?.video ? { width: info.video.width, height: info.video.height } : null, copy: !!(info?.video && COPY_OK.has(info.video.codec)), duration: info?.duration || 0,
       audio: (info?.audio || []).map(x => ({ n: x.n, label: [langName(x.lang) || 'Piste ' + (x.n + 1), x.title && x.title !== langName(x.lang) && x.title.length <= 24 ? x.title : '', x.channels > 2 ? x.channels === 6 ? '5.1' : x.channels + ' canaux' : ''].filter(Boolean).join(' · ') })),
       subs: subList(entry, idx, info), title: s.name, kind: s.kind, file: s.files[pos] || null, next: s.kind === 'series' ? s.files[pos + 1] || null : null, episodes: s.kind === 'series' ? s.files : [], resume: entry.watch?.[idx]?.t || 0,
     });
