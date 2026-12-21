@@ -1,6 +1,7 @@
 import { I, $, $$, esc, fmtSize, fmtSpeed, fmtDur, fmtEta, pct, store, titleOf, thumb, cover, started, watched, nextFile, epName, call, toast, WEB, media } from './ui.js';
 import { openPlayer, closePlayer, isPlayerOpen, playerDrop } from './player.js';
 import { initProfiles, syncProfiles } from './profiles.js';
+import { placeholder } from './shared.js';
 
 const app = $('#app'), hc = $('#hovercard'), modalRoot = $('#modal-root');
 const SINTEL = 'magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent';
@@ -8,36 +9,62 @@ let sig = '', detail = null, lastView = '#/', loaded = false;
 
 const place = () => store.lib?.place || 'cet ordinateur';
 
-// ───────── recherche de torrents sur internet ─────────
+// ───────── recherche sur internet : cartes du catalogue, fiche d'un titre, torrents ─────────
 const canFind = () => !WEB && store.lib.canAdd !== false;
 const isLink = v => /^magnet:\?/i.test(v) || /^[0-9a-f]{40}$/i.test(v);
-const web = { q: '', state: 'idle', results: [], source: '', err: '' };
-let webTimer = 0, webSeq = 0;
-function webHTML() {
-  if (web.state === 'wait') return '<div class="wr-note">Recherche sur internet…</div>';
+const web = { q: '', state: 'idle', items: [], err: '', raw: false, rawState: 'idle', results: [], source: '', rawErr: '' };
+let webTimer = 0, webSeq = 0, cat = null;
+const fallbackImg = name => 'data:image/svg+xml,' + encodeURIComponent(placeholder(name || 'VALFLIX'));
+// Une image du catalogue qui manque est remplacée par l'image d'attente du titre.
+document.addEventListener('error', e => { const i = e.target; if (i.tagName === 'IMG' && i.dataset.fb != null && !i.dataset.failed) { i.dataset.failed = 1; i.src = fallbackImg(i.dataset.fb); } }, true);
+
+const catCard = x => `<a class="card cat" href="#" data-cat="${esc(x.key)}" draggable="false" aria-label="${esc(x.name)}"><img src="${esc(x.image || fallbackImg(x.name))}" data-fb="${esc(x.name)}" alt="" loading="lazy"><span class="card-name">${esc(x.name)}</span><span class="tag dark">${x.type === 'series' ? 'Série' : 'Film'}${x.year ? ' · ' + x.year : ''}</span></a>`;
+// Une ligne par torrent. mode 'raw' : le nom du film en titre ; dans une fiche : ce qui distingue les versions entre elles.
+function versionRow(r, mode) {
+  const quality = r.tags.filter(t => t !== 'Filmé en salle'), cam = r.tags.includes('Filmé en salle');
+  const pack = r.whole ? 'Série complète' : r.episode != null ? `Saison ${r.season ?? 1} · épisode ${r.episode}` : r.season != null ? `Saison ${r.season} complète` : '';
+  const head = mode === 'raw' ? `${r.title}${r.year ? ` (${r.year})` : ''}${pack ? ' · ' + pack : ''}` : mode === 'series' ? pack || r.title : quality.join(' · ') || 'Qualité non précisée';
+  const badges = (mode === 'movie' ? [] : quality).map(t => `<span class="badge">${esc(t)}</span>`).join('') + (cam ? '<span class="badge warn">Filmé en salle</span>' : '') + (r.best ? '<span class="badge good">Conseillée</span>' : '');
+  const btn = r.have ? `<button class="btn ghost" data-info="${r.hash}">Déjà ajouté</button>` : !r.fits ? '<button class="btn ghost" disabled>Trop gros</button>' : `<button class="btn red" data-web="${r.hash}">Ajouter</button>`;
+  return `<div class="wr"><div class="wr-main"><b>${esc(head)}</b><small>${esc(r.name)}</small><div class="wr-tags">${badges}<span>${fmtSize(r.size)}</span><span>${r.seeders} source${r.seeders > 1 ? 's' : ''}</span>${r.fits || r.have ? '' : `<span>pas assez de place libre sur ${esc(place())}</span>`}</div></div>${btn}</div>`;
+}
+function catGrid() {
+  if (web.state === 'wait') return '<div class="wr-note">Recherche…</div>';
   if (web.state === 'err') return `<div class="wr-note">${esc(web.err)}</div>`;
   if (web.state !== 'done') return '';
-  if (!web.results.length) return `<div class="wr-note">Aucun torrent trouvé pour « ${esc(web.q)} ». Essaie le titre d'origine (souvent en anglais), avec l'année : « Elysium 2013 ».</div>`;
-  return web.results.map(r => {
-    const ep = r.season != null && r.episode != null ? ` · S${r.season}:E${r.episode}` : r.season != null ? ` · Saison ${r.season}` : '';
-    const btn = r.have ? `<button class="btn ghost" data-info="${r.hash}">Déjà ajouté</button>` : !r.fits ? '<button class="btn ghost" disabled>Trop gros</button>' : `<button class="btn red" data-web="${r.hash}">Ajouter</button>`;
-    return `<div class="wr"><div class="wr-main"><b>${esc(r.title)}${r.year ? ` (${r.year})` : ''}${ep}</b><small>${esc(r.name)}</small>
-      <div class="wr-tags">${r.tags.map(t => `<span class="badge${t === 'Filmé en salle' ? ' warn' : ''}">${esc(t)}</span>`).join('')}<span>${fmtSize(r.size)}</span><span>${r.seeders} source${r.seeders > 1 ? 's' : ''}</span>${r.fits || r.have ? '' : `<span>pas assez de place libre sur ${esc(place())}</span>`}</div></div>${btn}</div>`;
-  }).join('') + `<div class="wr-foot">Résultats de ${esc(web.source)}, les plus partagés d'abord. Plus un torrent a de sources, plus il démarre vite.</div>`;
+  return web.items.length ? `<div class="grid">${web.items.map(catCard).join('')}</div>` : `<div class="wr-note">Aucun film ni série trouvé pour « ${esc(web.q)} ». Vérifie l'orthographe, ou essaie le titre d'origine.</div>`;
 }
-const paintWeb = () => { const el = $('#web-results'); if (el) el.innerHTML = webHTML(); };
+function rawBlock() {
+  if (web.state !== 'done' && !web.raw) return '';
+  if (!web.raw) return `<div class="raw-more"><button data-act="raw">Tu ne trouves pas ? Voir tous les torrents pour « ${esc(web.q)} »</button></div>`;
+  let body;
+  if (web.rawState === 'err') body = `<div class="wr-note">${esc(web.rawErr)}</div>`;
+  else if (web.rawState !== 'done') body = '<div class="wr-note">Recherche des torrents…</div>';
+  else if (!web.results.length) body = `<div class="wr-note">Aucun torrent trouvé pour « ${esc(web.q)} ». Essaie le titre d'origine (souvent en anglais), avec l'année : « Elysium 2013 ».</div>`;
+  else body = web.results.map(r => versionRow(r, 'raw')).join('') + `<div class="wr-foot">Résultats de ${esc(web.source)}, les plus partagés d'abord. Plus un torrent a de sources, plus il démarre vite.</div>`;
+  return `<h2 class="sec">Torrents trouvés</h2><div class="wr-list">${body}</div>`;
+}
+function paintWeb() { const a = $('#cat-results'), b = $('#raw-results'); if (a) a.innerHTML = catGrid(); if (b) b.innerHTML = rawBlock(); }
 function webSearch(q, now) {
   q = q.trim();
-  if (!canFind() || q.length < 2 || isLink(q)) { clearTimeout(webTimer); webSeq++; Object.assign(web, { q: '', state: 'idle', results: [] }); return paintWeb(); }
+  if (!canFind() || q.length < 2 || isLink(q)) { clearTimeout(webTimer); webSeq++; Object.assign(web, { q: '', state: 'idle', items: [], raw: false, results: [] }); return paintWeb(); }
   if (q === web.q && !(now && web.state === 'err')) { if (now && web.state === 'wait') { clearTimeout(webTimer); runWeb(); } return; }
-  Object.assign(web, { q, state: 'wait', results: [] }); paintWeb();
+  Object.assign(web, { q, state: 'wait', items: [], raw: false, rawState: 'idle', results: [] }); paintWeb();
   clearTimeout(webTimer); webSeq++;
-  if (now) runWeb(); else webTimer = setTimeout(runWeb, 700);
+  if (now) runWeb(); else webTimer = setTimeout(runWeb, 600);
 }
 async function runWeb() {
   const seq = ++webSeq, q = web.q;
-  try { const r = await call('GET', '/api/search?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { state: 'done', results: r.results, source: r.source }); }
+  try { const r = await call('GET', '/api/catalog?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { state: 'done', items: r.items }); }
   catch (e) { if (seq !== webSeq) return; Object.assign(web, { state: 'err', err: e.message }); }
+  paintWeb();
+  if (!web.items.length) runRaw(); // rien au catalogue : on montre directement les torrents
+}
+async function runRaw() {
+  const seq = webSeq, q = web.q;
+  Object.assign(web, { raw: true, rawState: 'wait' }); paintWeb();
+  try { const r = await call('GET', '/api/search?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { rawState: 'done', results: r.results, source: r.source }); }
+  catch (e) { if (seq !== webSeq) return; Object.assign(web, { rawState: 'err', rawErr: e.message }); }
   paintWeb();
 }
 function searchPage(titles, raw) {
@@ -45,9 +72,52 @@ function searchPage(titles, raw) {
   if (!canFind()) return gridPage('Recherche', mine, `Aucun résultat pour « ${esc(raw)} » dans ta bibliothèque.`, `Titres associés à : ${raw}`);
   return `<div class="page"><h1>Recherche</h1><div class="sub">${esc(`Résultats pour : ${raw}`)}</div>
     ${mine.length ? `<h2 class="sec">Dans ta bibliothèque</h2><div class="grid">${mine.map(card).join('')}</div>` : ''}
-    <h2 class="sec">À ajouter depuis internet</h2><div class="wr-list" id="web-results">${webHTML()}</div></div>`;
+    <h2 class="sec">Films et séries à ajouter</h2><div id="cat-results">${catGrid()}</div><div id="raw-results">${rawBlock()}</div></div>`;
 }
 function goSearch(q) { closeDialog(); sInput.value = q; $('#search').classList.add('open'); location.hash = '#/search/' + encodeURIComponent(q); webSearch(q, true); }
+
+// ───────── fiche d'un titre du catalogue : image, résumé, versions à ajouter ─────────
+function catFiche() {
+  const c = cat, i = c.info || c.item || {}, name = i.name || '', series = i.type === 'series', done = c.state === 'done';
+  const have = c.results.find(r => r.have), best = c.results.find(r => r.best);
+  let action = '';
+  if (c.state === 'wait') action = '<span class="dm-wait">Recherche des versions disponibles…</span>';
+  else if (have && !series) action = `<button class="btn-play" data-info="${have.hash}">${I.play}Déjà dans ta bibliothèque</button>`;
+  else if (best) action = `<button class="btn-play" data-web="${best.hash}">${I.add}Ajouter${best.tags[0] ? ' · ' + esc(best.tags[0]) : ''} · ${fmtSize(best.size)}</button>`;
+  else if (done && series && c.results.length) action = '<span class="dm-wait">Choisis une saison ou un épisode plus bas.</span>';
+  const meta = [i.rating ? `<span class="match">Note ${i.rating} %</span>` : '', i.year || '', series ? (i.seasons ? `${i.seasons} saison${i.seasons > 1 ? 's' : ''}` : 'Série') : i.runtime ? fmtDur(i.runtime * 60) : 'Film'].filter(Boolean);
+  const seasons = [...new Set(c.results.filter(r => !r.whole && r.season != null).map(r => r.season))].sort((a, b) => a - b), whole = c.results.some(r => r.whole);
+  const shown = !series || c.season === '' ? c.results : c.season === 'w' ? c.results.filter(r => r.whole) : c.results.filter(r => !r.whole && r.season === +c.season);
+  let list;
+  if (c.state === 'wait') list = '<div class="wr-note">Recherche des versions disponibles…</div>';
+  else if (c.state === 'err' || (c.error && !c.results.length)) list = `<div class="wr-note">${esc(c.error)}</div>`;
+  else if (!c.results.length) list = '<div class="wr-note">Aucun torrent trouvé pour ce titre pour l\'instant. Les sorties récentes mettent parfois quelques semaines à arriver.</div>';
+  else list = shown.map(r => versionRow(r, series ? 'series' : 'movie')).join('') + `<div class="wr-foot">Résultats de ${esc(c.source)}, les plus partagés d'abord. Plus une version a de sources, plus elle démarre vite.</div>`;
+  const pick = series && seasons.length + (whole ? 1 : 0) > 1 ? `<select data-cat-season aria-label="Saison"><option value="">Tout voir</option>${seasons.map(n => `<option value="${n}"${String(n) === c.season ? ' selected' : ''}>Saison ${n}</option>`).join('')}${whole ? `<option value="w"${c.season === 'w' ? ' selected' : ''}>Série complète</option>` : ''}</select>` : done && c.results.length ? `<span>${c.results.length} version${c.results.length > 1 ? 's' : ''}</span>` : '';
+  return `<div class="dm" role="dialog" aria-modal="true" aria-label="${esc(name)}">
+    <button class="dm-close" data-close aria-label="Fermer">${I.close}</button>
+    <div class="dm-hero"><img src="${esc(i.backdrop || i.image || fallbackImg(name))}" data-fb="${esc(name)}" alt=""><div class="dm-hero-in"><div class="treatment">${esc(name)}</div><div class="dm-actions">${action}</div></div></div>
+    <div class="dm-body"><div class="dm-cols"><div><div class="meta">${meta.map(m => `<span>${m}</span>`).join('')}</div><p>${esc(i.overview || (c.info ? 'Pas de résumé pour ce titre.' : ''))}</p></div>
+      <div class="facts"><div><span>Type : </span>${series ? 'Série' : 'Film'}</div>${i.genres?.length ? `<div><span>Genres : </span>${i.genres.map(esc).join(', ')}</div>` : ''}${i.original && i.original !== name ? `<div><span>Titre d'origine : </span>${esc(i.original)}</div>` : ''}</div></div>
+      <div class="ep-head"><h3>Versions disponibles</h3>${pick}</div><div class="wr-list">${list}</div>
+    </div></div>`;
+}
+function renderCat() {
+  if (!cat) return;
+  let ov = $('.overlay[data-catov]', modalRoot);
+  if (!ov) { modalRoot.innerHTML = '<div class="overlay" data-catov></div>'; ov = modalRoot.firstChild; document.body.classList.add('locked'); }
+  const top = ov.scrollTop, fresh = !ov.firstChild;
+  ov.innerHTML = catFiche(); ov.scrollTop = top;
+  if (!fresh) ov.firstChild.style.animation = 'none';
+}
+async function openCat(key) {
+  hideHover(); detail = null;
+  const mine = cat = { key, item: web.items.find(x => x.key === key), state: 'wait', results: [], season: '', source: '', error: '' };
+  renderCat();
+  try { const r = await call('GET', '/api/title?key=' + encodeURIComponent(key)); if (cat !== mine) return; Object.assign(cat, { state: 'done', info: r.info, results: r.results, source: r.source, error: r.error }); }
+  catch (e) { if (cat !== mine) return; Object.assign(cat, { state: 'err', error: e.message }); }
+  renderCat();
+}
 
 // ───────── état d'un titre, en mots ─────────
 function status(t) {
@@ -253,11 +323,11 @@ function renderDetail() {
   ov.innerHTML = detailHTML(t); ov.scrollTop = top;
   if (!fresh) ov.firstChild.style.animation = 'none';
 }
-function openDetail(id) { hideHover(); detail = id; season = null; closeDialog(true); renderDetail(); }
-function closeDetail() { detail = null; modalRoot.innerHTML = ''; document.body.classList.remove('locked'); }
+function openDetail(id) { hideHover(); detail = id; cat = null; season = null; closeDialog(true); renderDetail(); }
+function closeDetail() { detail = null; cat = null; modalRoot.innerHTML = ''; document.body.classList.remove('locked'); }
 
 // ───────── boîtes de dialogue ─────────
-function dialog(html) { hideHover(); detail = null; modalRoot.innerHTML = `<div class="overlay" data-dialog><div class="dialog" role="dialog" aria-modal="true">${html}</div></div>`; document.body.classList.add('locked'); $('input, button.red', modalRoot)?.focus(); }
+function dialog(html) { hideHover(); detail = null; cat = null; modalRoot.innerHTML = `<div class="overlay" data-dialog><div class="dialog" role="dialog" aria-modal="true">${html}</div></div>`; document.body.classList.add('locked'); $('input, button.red', modalRoot)?.focus(); }
 function closeDialog(keepDetail) { if ($('.overlay[data-dialog]', modalRoot)) { modalRoot.innerHTML = ''; if (!keepDetail) document.body.classList.remove('locked'); } }
 function openAdd() {
   dialog(`<button class="dm-close" data-close aria-label="Fermer">${I.close}</button><h2>Ajouter un torrent</h2><p>${WEB ? 'La lecture démarre dès les premières minutes reçues. Tout se passe dans cet onglet : garde-le ouvert.' : 'La lecture démarre dès les premières minutes reçues. Le fichier complet reste sur ' + place() + '.'}</p>
@@ -302,14 +372,14 @@ document.addEventListener('click', async e => {
   if (!el) return;
   const d = el.dataset;
   if (el.matches('.overlay')) { if (e.target === el) { closeDetail(); closeDialog(); } return; }
-  if (el.matches('.card')) { e.preventDefault(); return openDetail(d.id); }
+  if (el.matches('.card')) { e.preventDefault(); return d.cat ? openCat(d.cat) : openDetail(d.id); }
   if (el.matches('.arrow')) { const tr = $('.track', el.parentElement); return tr.scrollBy({ left: (el.classList.contains('l') ? -1 : 1) * (tr.clientWidth - 2 * parseFloat(getComputedStyle(tr).paddingLeft) + 8), behavior: 'smooth' }); }
   if ('close' in d) { closeDetail(); return closeDialog(); }
   if (d.play) return play(d.play, d.idx);
   if (d.web) {
-    const r = web.results.find(x => x.hash === d.web); if (!r) return;
+    const r = [...(cat?.results || []), ...web.results].find(x => x.hash === d.web); if (!r) return;
     el.disabled = true; el.textContent = 'Ajout…';
-    if (await addTorrent(r.magnet)) { r.have = true; sInput.value = ''; $('#search').classList.remove('open'); } else paintWeb();
+    if (await addTorrent(r.magnet)) { r.have = true; closeDetail(); sInput.value = ''; $('#search').classList.remove('open'); } else { paintWeb(); renderCat(); }
     return;
   }
   if (d.info) return openDetail(d.info);
@@ -317,6 +387,7 @@ document.addEventListener('click', async e => {
   if (d.delOk) { try { await call('DELETE', '/api/torrents/' + d.delOk); toast('Titre supprimé.'); } catch (err) { toast(err.message); } closeDialog(); return refresh(true); }
   if (d.mylist) { try { await call('POST', `/api/torrents/${d.mylist}/mylist`); } catch (err) { toast(err.message); } await refresh(true); if (hoverId === d.mylist) hc.innerHTML = hoverHTML(titleOf(d.mylist)); return; }
   if (d.toggle) { const t = titleOf(d.toggle); try { await call('POST', `/api/torrents/${d.toggle}/${t?.paused ? 'resume' : 'pause'}`); } catch (err) { toast(err.message); } return refresh(true); }
+  if (d.act === 'raw') return runRaw();
   if (d.act === 'add') return openAdd();
   if (d.act === 'settings') return openSettings();
   if (d.act === 'downloads') { location.hash = '#/telechargements'; return; }
@@ -336,10 +407,10 @@ document.addEventListener('submit', async e => {
     try { await call('POST', '/api/config', { tmdbKey: form.tmdbKey.value }); closeDialog(); toast('Paramètres enregistrés.'); refresh(true); } catch (x) { err.textContent = x.message; }
   }
 });
-document.addEventListener('change', e => { if (e.target.matches('[data-season]')) { season = +e.target.value; renderDetail(); } });
+document.addEventListener('change', e => { if (e.target.matches('[data-season]')) { season = +e.target.value; renderDetail(); } if (e.target.matches('[data-cat-season]') && cat) { cat.season = e.target.value; renderCat(); } });
 document.addEventListener('keydown', e => {
   if (isPlayerOpen()) return;
-  if (e.key === 'Escape') { if ($('.overlay[data-dialog]', modalRoot)) closeDialog(); else if (detail) closeDetail(); else if ($('#search').classList.contains('open')) closeSearch(); }
+  if (e.key === 'Escape') { if ($('.overlay[data-dialog]', modalRoot)) closeDialog(); else if (detail || cat) closeDetail(); else if ($('#search').classList.contains('open')) closeSearch(); }
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.ep')) { e.preventDefault(); e.target.click(); }
 });
 // Coller un lien magnet n'importe où sur la page l'ajoute directement.

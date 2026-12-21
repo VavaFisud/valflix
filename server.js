@@ -10,7 +10,7 @@ import os from 'node:os';
 import WebTorrent from 'webtorrent';
 import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
 import { speechTrack, parseCues, align } from './subsync.js';
-import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime } from './finder.js';
+import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb } from './finder.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
@@ -213,8 +213,12 @@ async function pumpThumbs() {
 // ───────────────────────── fiches (TMDB, facultatif) ─────────────────────────
 async function fetchMeta(id, force = false) {
   const e = lib.titles[id], key = lib.config.tmdbKey;
-  if (!e || !key || (e.meta && !force) || !e.rawName) return;
-  const m = await tmdbMeta(e.rawName, key);
+  if (!e || (e.meta && !force) || !e.rawName) return;
+  // La fiche IMDb du torrent donne le bon film à coup sûr ; à défaut, on cherche par le nom.
+  const p = parseName(e.rawName), series = /\b(S\d{1,2}|seasons?|saisons?|complete|int[ée]grale)\b/i.test(e.rawName.replace(/[._]/g, ' ')) || videosOf(e).length > 2;
+  if (!e.imdb) { e.imdb = imdbHint.get(id) || await findImdb(p.title, p.year, series).catch(() => '') || undefined; }
+  let m = e.imdb ? await metaByImdb(e.imdb, key, series).catch(() => null) : null;
+  if (!m && key) m = await tmdbMeta(e.rawName, key).catch(() => null);
   if (m && lib.titles[id]) { lib.titles[id].meta = m; save(); }
 }
 
@@ -506,6 +510,7 @@ async function api(req, res, url) {
       const t0 = Date.now(), nid = await addNew(src), en = lib.titles[nid];
       if (en && !en.addedBy && en.addedAt >= t0) { en.addedBy = me.id; save(); }
       if (en && !en.imdb && imdbHint.has(nid)) { en.imdb = imdbHint.get(nid); save(); }
+      fetchMeta(nid).catch(() => {});
       return json(res, { id: nid });
     } catch (err) { return json(res, { error: 'Torrent illisible : ' + err.message }, 400); }
   }
@@ -513,6 +518,23 @@ async function api(req, res, url) {
     if (!boss && !me.canAdd) return deny(res, 'Ton profil ne peut pas ajouter de titres.');
     const data = await searchTorrents(q.get('q')), free = await freeBytes();
     return json(res, { source: data.source, results: data.results.map(r => ({ ...r, have: !!lib.titles[r.hash], fits: free - r.size >= MIN_FREE })) });
+  }
+  if ((a === 'catalog' || a === 'title') && M === 'GET') {
+    if (!boss && !me.canAdd) return deny(res, 'Ton profil ne peut pas ajouter de titres.');
+    const down = () => json(res, { error: 'Le catalogue ne répond pas pour l\'instant. Réessaie dans une minute.' }, 502);
+    if (a === 'catalog') { try { return json(res, { items: await catalog(q.get('q'), lib.config.tmdbKey) }); } catch { return down(); } }
+    const info = await titleInfo(q.get('key'), lib.config.tmdbKey).catch(() => undefined);
+    if (info === undefined) return down();
+    if (!info) return json(res, { error: 'Titre introuvable.' }, 404);
+    let data = { results: [], source: '' }, error = '';
+    try { data = await versionsFor(info); } catch (err) { error = err.message; }
+    const free = await freeBytes(), w = { '1080p': 1, '720p': 0.7, '4K': 0.25, '480p': 0.3 };
+    const results = data.results.map(r => ({ ...r, have: !!lib.titles[r.hash], fits: free - r.size >= MIN_FREE }));
+    // version conseillée d'un film : beaucoup de sources, 1080p de préférence, pas une copie filmée en salle, pas un fichier énorme
+    const score = r => (!r.fits || r.tags.includes('Filmé en salle') ? 0 : r.seeders * (w[r.tags[0]] || 0.5) * (r.size > 12e9 ? 0.3 : 1));
+    const best = info.type === 'movie' ? [...results].sort((x, y) => score(y) - score(x))[0] : null;
+    if (best && score(best) > 0) best.best = true;
+    return json(res, { info, source: data.source, results, error });
   }
   if (a === 'config' && M === 'POST') {
     if (!boss) return deny(res);
@@ -663,6 +685,7 @@ server.listen(PORT, HOST, () => {
     if (ip) console.log(`  Autres appareils du même Wi-Fi → http://${ip}:${PORT}/?k=${KEY}\n`);
   }
   for (const e of Object.values(lib.titles)) if (!e.paused) { try { start(e.id); } catch (err) { console.error(err.message); } }
+  (async () => { for (const e of Object.values(lib.titles)) if (!e.meta) await fetchMeta(e.id).catch(() => {}); })();
 });
 process.on('uncaughtException', e => console.error('[erreur]', e.message));
 process.on('unhandledRejection', e => console.error('[erreur]', e?.message || e));

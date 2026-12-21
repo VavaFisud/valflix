@@ -49,7 +49,9 @@ Supprimer un titre dans l'appli efface aussi ses fichiers.
 
 ## Chercher un film ou une série
 
-Version serveur seulement. Écris un titre dans la loupe en haut, dans la fenêtre « Ajouter un torrent » ou sur l'accueil vide : VALFLIX montre ce qu'il y a déjà dans ta bibliothèque, puis les torrents trouvés sur internet (index public The Pirate Bay ; Torrents-CSV prend le relais s'il ne répond pas), les plus partagés d'abord, avec la taille, la qualité et la langue lues dans le nom. « Ajouter » lance le téléchargement. Un torrent trop gros pour la place libre est grisé. Le titre d'origine avec l'année donne les meilleurs résultats : « Elysium 2013 ». Seuls les profils autorisés à ajouter des titres voient cette recherche.
+Version serveur seulement. Écris un titre dans la loupe en haut, dans la fenêtre « Ajouter un torrent » ou sur l'accueil vide : VALFLIX montre ce qu'il y a déjà dans ta bibliothèque, puis les films et séries du catalogue sous forme de cartes avec leur image. Un clic sur une carte ouvre sa fiche : image, résumé, note, et les versions disponibles (torrents de l'index public The Pirate Bay ; Torrents-CSV prend le relais s'il ne répond pas), les plus partagées d'abord. Pour un film, le bouton « Ajouter » de la fiche prend la version conseillée (beaucoup de sources, 1080p de préférence) ; pour une série, on choisit la saison. Un torrent trop gros pour la place libre est grisé. « Voir tous les torrents » donne la liste brute quand le catalogue ne connaît pas le titre. Seuls les profils autorisés à ajouter des titres voient cette recherche.
+
+Avec une clé TMDB (Paramètres), titres et résumés sont en français ; sans clé, ils viennent du catalogue public Cinemeta, en anglais. Dans les deux cas, chaque titre de la bibliothèque reçoit son image tout seul.
 
 Tu es responsable de ce que tu télécharges : ne prends que des œuvres libres de droits ou que tu as le droit de copier.
 

@@ -27,6 +27,15 @@ export function tagsOf(name) {
 const LOOKS_VIDEO = /\b(2160p|1080p|720p|480p|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|hdtv|hdrip|dvdrip|x264|x265|h\.?264|h\.?265|hevc|xvid|s\d{1,2}e\d{1,3})\b/i;
 const ADULT = /\b(xxx|porn|hentai|brazzers|onlyfans)\b/i;
 
+// Série : un épisode, une saison entière ou toute la série ?
+function packOf(name, p) {
+  if (p.episode != null) return { season: p.season, episode: p.episode, whole: false };
+  const s = name.replace(/[._]/g, ' ');
+  if (/\b(complete series|the complete|int[ée]grale|S\d{1,2}\s*-\s*S?\d{1,2}|seasons?\s*\d{1,2}\s*(?:-|to|a|à|&)\s*\d{1,2})\b/i.test(s)) return { season: null, episode: null, whole: true };
+  const m = /\b(?:S|season|saison)\s*(\d{1,2})\b/i.exec(s);
+  return { season: m ? +m[1] : null, episode: null, whole: false };
+}
+
 const found = new Map();              // recherche → { at, data }
 export const imdbHint = new Map();   // empreinte du torrent → fiche IMDb (sert ensuite à trouver les sous-titres)
 
@@ -52,7 +61,7 @@ export async function searchTorrents(query) {
   const seen = new Set();
   const results = list.filter(x => x.seeders > 0 && !ADULT.test(x.name) && !seen.has(x.hash) && seen.add(x.hash))
     .sort((a, b) => b.seeders - a.seeders).slice(0, 40)
-    .map(x => { const p = parseName(x.name); if (x.imdb) imdbHint.set(x.hash, x.imdb); return { hash: x.hash, name: x.name, title: p.title, year: p.year, season: p.season, episode: p.episode, size: x.size, seeders: x.seeders, trusted: x.trusted, tags: tagsOf(x.name), magnet: magnetOf(x.hash, x.name) }; });
+    .map(x => { const p = parseName(x.name); if (x.imdb) imdbHint.set(x.hash, x.imdb); return { hash: x.hash, name: x.name, title: p.title, year: p.year, ...packOf(x.name, p), size: x.size, seeders: x.seeders, trusted: x.trusted, tags: tagsOf(x.name), magnet: magnetOf(x.hash, x.name) }; });
   if (imdbHint.size > 3000) for (const k of [...imdbHint.keys()].slice(0, 1000)) imdbHint.delete(k);
   const data = { results, source };
   if (found.size > 200) found.delete(found.keys().next().value);
@@ -110,4 +119,88 @@ export async function fetchSub(url) {
 export function retime(vtt, shift, scale = 1) {
   const fmt = x => { const ms = Math.max(0, Math.round(x * 1000)), h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, s = Math.floor(ms / 1000) % 60; return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`; };
   return vtt.split('\n').map(line => !line.includes('-->') ? line : line.replace(/(?:(\d+):)?(\d{1,2}):(\d{2})\.(\d{1,3})/g, (_, h, m, s, ms) => fmt(((+h || 0) * 3600 + +m * 60 + +s + +(ms + '00').slice(0, 3) / 1000) * scale + shift))).join('\n');
+}
+
+// ───────────────────────── catalogue : cartes avec images, fiche d'un titre, versions ─────────────────────────
+// Avec une clé TMDB : titres, résumés et images en français. Sans clé : catalogue public Cinemeta (en anglais).
+const TMDB = 'https://api.themoviedb.org/3', TIMG = 'https://image.tmdb.org/t/p/', MH = 'https://images.metahub.space';
+const memo = new Map();
+async function keep(key, ms, fn) {
+  const hit = memo.get(key);
+  if (hit && Date.now() - hit.at < ms) return hit.v;
+  const v = await fn();
+  if (memo.size > 400) memo.delete(memo.keys().next().value);
+  memo.set(key, { at: Date.now(), v });
+  return v;
+}
+const tmdbUrl = (path, key, extra = {}) => `${TMDB}${path}?${new URLSearchParams({ api_key: key, language: 'fr-FR', ...extra })}`;
+const yearOf = v => +String(v || '').slice(0, 4) || null;
+
+async function tmdbSearch(q, key) {
+  const j = await getJson(tmdbUrl('/search/multi', key, { query: q, include_adult: 'false' }));
+  return (j.results || []).filter(x => (x.media_type === 'movie' || x.media_type === 'tv') && (x.backdrop_path || x.poster_path)).slice(0, 18)
+    .map(x => ({ key: (x.media_type === 'movie' ? 'm' : 's') + x.id, type: x.media_type === 'movie' ? 'movie' : 'series', name: x.title || x.name, year: yearOf(x.release_date || x.first_air_date), image: x.backdrop_path ? `${TIMG}w500${x.backdrop_path}` : `${TIMG}w342${x.poster_path}` }));
+}
+async function cineSearch(q) {
+  const one = async type => { try { return ((await getJson(`https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(q)}.json`)).metas || []).filter(m => /^tt\d+$/.test(m.id) && m.poster && m.releaseInfo).slice(0, 10); } catch { return []; } };
+  const [films, series] = await Promise.all([one('movie'), one('series')]), out = [];
+  for (let i = 0; i < 10; i++) for (const [list, type] of [[films, 'movie'], [series, 'series']]) if (list[i]) out.push({ key: `${list[i].id}.${type[0]}`, type, name: list[i].name, year: yearOf(list[i].releaseInfo), image: `${MH}/background/small/${list[i].id}/img` });
+  return out.slice(0, 18);
+}
+export async function catalog(query, tmdbKey) {
+  const q = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (q.length < 2) return [];
+  return keep(`cat:${tmdbKey ? 1 : 0}:${q.toLowerCase()}`, 600000, async () => {
+    if (tmdbKey) { try { return await tmdbSearch(q, tmdbKey); } catch {} }
+    return cineSearch(q);
+  });
+}
+
+async function cineInfo(imdb, type) {
+  const m = (await getJson(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`)).meta;
+  if (!m?.name) return null;
+  return { imdb, type, name: m.name, original: m.name, year: yearOf(m.releaseInfo || m.year), overview: m.description || '', genres: (m.genres || []).slice(0, 3), rating: +m.imdbRating ? Math.round(+m.imdbRating * 10) : null, runtime: parseInt(m.runtime) || null, backdrop: `${MH}/background/medium/${imdb}/img`, image: `${MH}/background/small/${imdb}/img` };
+}
+// Fiche complète d'un titre du catalogue (clé rendue par catalog()).
+export async function titleInfo(key, tmdbKey) {
+  key = String(key || '');
+  return keep(`info:${tmdbKey ? 1 : 0}:${key}`, 3600000, async () => {
+    let m = /^([ms])(\d+)$/.exec(key);
+    if (m && tmdbKey) {
+      const tv = m[1] === 's', d = await getJson(tmdbUrl(`/${tv ? 'tv' : 'movie'}/${m[2]}`, tmdbKey, { append_to_response: 'external_ids' }));
+      const imdb = d.imdb_id || d.external_ids?.imdb_id || '';
+      return { imdb: /^tt\d+$/.test(imdb) ? imdb : '', type: tv ? 'series' : 'movie', name: d.title || d.name, original: d.original_title || d.original_name || d.title || d.name, year: yearOf(d.release_date || d.first_air_date), overview: d.overview || '',
+        genres: (d.genres || []).map(g => g.name).slice(0, 3), rating: d.vote_average ? Math.round(d.vote_average * 10) : null, runtime: d.runtime || d.episode_run_time?.[0] || null, seasons: d.number_of_seasons || null,
+        backdrop: d.backdrop_path ? `${TIMG}w1280${d.backdrop_path}` : d.poster_path ? `${TIMG}w780${d.poster_path}` : '', image: d.backdrop_path ? `${TIMG}w500${d.backdrop_path}` : '' };
+    }
+    m = /^(tt\d+)\.([ms])$/.exec(key);
+    if (m) return cineInfo(m[1], m[2] === 's' ? 'series' : 'movie');
+    return null;
+  });
+}
+// Les torrents d'un titre précis : par sa fiche IMDb (résultats exacts), sinon par son nom.
+export async function versionsFor(info) {
+  let data = info.imdb ? await searchTorrents(info.imdb).catch(() => null) : null;
+  if (!data?.results.length) data = await searchTorrents(`${info.original || info.name}${info.type === 'movie' && info.year ? ' ' + info.year : ''}`);
+  if (info.imdb) for (const r of data.results) imdbHint.set(r.hash, info.imdb);
+  return data;
+}
+// Fiche d'un titre de la bibliothèque (titre, résumé, image) à partir de sa fiche IMDb.
+export async function metaByImdb(imdb, tmdbKey, series) {
+  if (tmdbKey) {
+    try {
+      const j = await getJson(tmdbUrl(`/find/${imdb}`, tmdbKey, { external_source: 'imdb_id' }));
+      const tv = !j.movie_results?.[0], hit = j.movie_results?.[0] || j.tv_results?.[0];
+      if (hit) {
+        let genres = [];
+        try { genres = ((await getJson(tmdbUrl(`/${tv ? 'tv' : 'movie'}/${hit.id}`, tmdbKey))).genres || []).map(g => g.name).slice(0, 3); } catch {}
+        return { title: hit.title || hit.name, overview: hit.overview || '', year: yearOf(hit.release_date || hit.first_air_date), backdrop: hit.backdrop_path ? `${TIMG}w1280${hit.backdrop_path}` : '', rating: hit.vote_average ? Math.round(hit.vote_average * 10) : null, genres };
+      }
+    } catch {}
+  }
+  for (const type of series ? ['series', 'movie'] : ['movie', 'series']) {
+    const i = await cineInfo(imdb, type).catch(() => null);
+    if (i) return { title: i.name, overview: i.overview, year: i.year, backdrop: i.backdrop, rating: i.rating, genres: i.genres };
+  }
+  return null;
 }
