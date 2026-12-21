@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VALFLIX</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23141414'/%3E%3Cpath d='M8 7h5l3 12 3-12h5l-6 18h-4z' fill='%23e50914'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/bebas.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top">
+  <a class="logo" href="#/" aria-label="Accueil VALFLIX">VALFLIX</a>
+  <nav id="nav">
+    <a href="#/" data-r="home">Accueil</a>
+    <a href="#/series" data-r="series">Séries</a>
+    <a href="#/films" data-r="films">Films</a>
+    <a href="#/liste" data-r="liste">Ma liste</a>
+    <a href="#/telechargements" data-r="telechargements">Téléchargements</a>
+  </nav>
+  <div class="top-right">
+    <form id="search" role="search">
+      <button type="button" class="ib" id="search-btn" aria-label="Rechercher"></button>
+      <input id="search-input" type="search" placeholder="Titres, fichiers" autocomplete="off" aria-label="Rechercher dans la bibliothèque">
+    </form>
+    <button class="ib" id="add-btn" aria-label="Ajouter un torrent" title="Ajouter un torrent"></button>
+    <div class="profile" id="profile">
+      <button class="profile-btn" aria-label="Menu" aria-haspopup="true"><span class="avatar">V</span><span class="caret"></span></button>
+      <div class="menu" hidden>
+        <button data-act="settings">Paramètres</button>
+        <button data-act="add">Ajouter un torrent</button>
+        <button data-act="downloads">Téléchargements</button>
+      </div>
+    </div>
+  </div>
+</header>
+<main id="app"></main>
+<div id="hovercard" hidden></div>
+<div id="modal-root"></div>
+<div id="player" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="dropzone" hidden><div>Dépose ton fichier .torrent ici</div></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

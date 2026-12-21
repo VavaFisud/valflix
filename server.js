@@ -1,0 +1,423 @@
+// VALFLIX — serveur : moteur torrent + streaming + conversion vidéo + sous-titres.
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import WebTorrent from 'webtorrent';
+import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
+const DL = path.join(DATA, 'downloads');
+const TOR = path.join(DATA, 'torrents');
+const SUBS = path.join(DATA, 'subs');
+const THUMBS = path.join(DATA, 'thumbs');
+const PUBLIC = path.join(ROOT, 'public');
+const PORT = +process.env.PORT || 8765;
+const HOST = process.env.HOST || '127.0.0.1';
+const SELF = `http://127.0.0.1:${PORT}`;
+for (const d of [DL, TOR, SUBS, THUMBS]) fs.mkdirSync(d, { recursive: true });
+
+// ffmpeg : on ajoute les dossiers habituels au PATH (lancement hors terminal).
+process.env.PATH = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin'].filter(Boolean).join(path.delimiter);
+const HAS_FFMPEG = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
+const HW_H264 = HAS_FFMPEG && process.platform === 'darwin';
+
+const DIRECT_EXT = new Set(['.mp4', '.m4v', '.webm', '.mov']);
+const TEXT_SUBS = new Set(['subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text']);
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.json': 'application/json', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.ts': 'video/mp2t', '.vtt': 'text/vtt; charset=utf-8' };
+
+// ───────────────────────── bibliothèque (fichier JSON) ─────────────────────────
+const LIB_FILE = path.join(DATA, 'library.json');
+let lib = { titles: {}, config: {} };
+try { lib = { titles: {}, config: {}, ...JSON.parse(fs.readFileSync(LIB_FILE, 'utf8')) }; } catch {}
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    fsp.writeFile(LIB_FILE + '.tmp', JSON.stringify(lib)).then(() => fsp.rename(LIB_FILE + '.tmp', LIB_FILE)).catch(e => console.error('sauvegarde', e.message));
+  }, 300);
+}
+
+// ───────────────────────── noms de fichiers → titres ─────────────────────────
+// ───────────────────────── moteur torrent ─────────────────────────
+const client = new WebTorrent();
+client.on('error', e => console.error('[torrent]', e.message));
+const active = new Map(); // id → torrent
+
+function torrentSource(id) {
+  const f = path.join(TOR, id + '.torrent');
+  return fs.existsSync(f) ? fs.readFileSync(f) : lib.titles[id]?.magnet;
+}
+function wire(t, id) {
+  active.set(id, t);
+  t.on('metadata', () => {
+    const e = lib.titles[id]; if (!e) return;
+    e.rawName = t.name; e.size = t.length;
+    e.files = t.files.map((f, idx) => ({ idx, name: f.name, path: f.path, length: f.length }));
+    if (t.torrentFile) fsp.writeFile(path.join(TOR, id + '.torrent'), t.torrentFile).catch(() => {});
+    save(); fetchMeta(id).catch(() => {});
+  });
+  t.on('done', () => { const e = lib.titles[id]; if (e) { e.done = true; e.progress = 1; save(); } });
+  t.on('error', e => { console.error('[torrent]', id.slice(0, 8), e.message); if (active.get(id) === t) active.delete(id); });
+}
+function start(id) {
+  if (active.has(id)) return active.get(id);
+  const src = torrentSource(id);
+  if (!src) throw new Error('source du torrent introuvable');
+  const t = client.add(src, { path: DL });
+  wire(t, id);
+  return t;
+}
+function addNew(src) {
+  return new Promise((resolve, reject) => {
+    let t;
+    try { t = client.add(src, { path: DL }); } catch (e) { return reject(e); }
+    t.once('error', e => {
+      const dup = /duplicate torrent ([0-9a-f]{40})/i.exec(e.message);
+      if (dup && lib.titles[dup[1]]) return resolve(dup[1]);
+      reject(e);
+    });
+    t.once('infoHash', () => {
+      const id = t.infoHash;
+      if (!lib.titles[id]) lib.titles[id] = { id, magnet: typeof src === 'string' ? src : t.magnetURI, addedAt: Date.now(), progress: 0, watch: {}, subs: {} };
+      lib.titles[id].paused = false;
+      const dn = typeof src === 'string' && /[?&]dn=([^&]+)/.exec(src);
+      if (dn && !lib.titles[id].rawName) { try { lib.titles[id].rawName = decodeURIComponent(dn[1].replace(/\+/g, ' ')); } catch {} }
+      wire(t, id); save(); resolve(id);
+    });
+  });
+}
+async function ready(id, ms = 60000) {
+  const e = lib.titles[id];
+  if (!e) throw Object.assign(new Error('titre inconnu'), { status: 404 });
+  if (e.paused) { e.paused = false; save(); }
+  const t = start(id);
+  if (t.ready) return t;
+  await new Promise((res, rej) => {
+    const to = setTimeout(() => rej(Object.assign(new Error('le torrent ne répond pas encore (aucune source trouvée)'), { status: 504 })), ms);
+    t.once('ready', () => { clearTimeout(to); res(); });
+    t.once('error', err => { clearTimeout(to); rej(err); });
+  });
+  return t;
+}
+function stop(id, destroyStore = false) {
+  const t = active.get(id);
+  active.delete(id);
+  if (!t) return Promise.resolve();
+  if (lib.titles[id]) lib.titles[id].progress = t.progress;
+  return new Promise(res => t.destroy({ destroyStore }, () => res()));
+}
+async function removeTitle(id) {
+  const e = lib.titles[id]; if (!e) return;
+  await stop(id, true);
+  // Fichiers restés sur le disque (torrent en pause) : on ne supprime que dans le dossier de téléchargement.
+  if (e.rawName && !/[\\/]/.test(e.rawName) && !e.rawName.startsWith('..')) {
+    const target = path.resolve(DL, e.rawName);
+    if (target.startsWith(DL + path.sep)) await fsp.rm(target, { recursive: true, force: true }).catch(() => {});
+  }
+  for (const dir of [TOR, SUBS, THUMBS]) for (const f of await fsp.readdir(dir).catch(() => [])) if (f.startsWith(id)) await fsp.rm(path.join(dir, f), { force: true }).catch(() => {});
+  delete lib.titles[id]; save();
+}
+
+// ───────────────────────── résumé envoyé à l'interface ─────────────────────────
+const summary = e => buildSummary(e, active.get(e.id), idx => fs.existsSync(thumbPath(e.id, idx)));
+
+// ───────────────────────── ffmpeg / ffprobe ─────────────────────────
+function run(cmd, args, { timeout = 60000, max = 16 << 20 } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = []; let size = 0, err = '';
+    const to = setTimeout(() => { p.kill('SIGKILL'); reject(new Error(cmd + ' : délai dépassé')); }, timeout);
+    p.stdout.on('data', d => { size += d.length; if (size <= max) out.push(d); });
+    p.stderr.on('data', d => { if (err.length < 4000) err += d; });
+    p.on('error', e => { clearTimeout(to); reject(e); });
+    p.on('close', code => { clearTimeout(to); code === 0 ? resolve(Buffer.concat(out)) : reject(new Error(err.trim().split('\n').pop() || cmd + ' a échoué')); });
+  });
+}
+const streamUrl = (id, idx) => `${SELF}/api/stream/${id}/${idx}`;
+const probing = new Map();
+function probe(id, idx) {
+  const e = lib.titles[id];
+  if (e?.probe?.[idx]) return Promise.resolve(e.probe[idx]);
+  if (!HAS_FFMPEG) return Promise.reject(new Error('ffmpeg absent'));
+  const key = id + ':' + idx;
+  if (probing.has(key)) return probing.get(key);
+  const p = run('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', streamUrl(id, idx)], { timeout: 120000 })
+    .then(buf => {
+      const j = JSON.parse(buf.toString());
+      const v = j.streams.find(s => s.codec_type === 'video' && s.disposition?.attached_pic !== 1);
+      const info = {
+        duration: +j.format?.duration || 0,
+        video: v ? { codec: v.codec_name, width: v.width, height: v.height, pix: v.pix_fmt } : null,
+        audio: j.streams.filter(s => s.codec_type === 'audio').map((s, n) => ({ n, codec: s.codec_name, lang: s.tags?.language || '', title: s.tags?.title || '', channels: s.channels || 2 })),
+        subs: j.streams.filter(s => s.codec_type === 'subtitle').map(s => ({ index: s.index, codec: s.codec_name, lang: s.tags?.language || '', title: s.tags?.title || '', text: TEXT_SUBS.has(s.codec_name) })),
+      };
+      if (lib.titles[id]) { (lib.titles[id].probe ||= {})[idx] = info; save(); }
+      return info;
+    })
+    .finally(() => probing.delete(key));
+  probing.set(key, p);
+  return p;
+}
+const V_OK = new Set(['h264', 'vp8', 'vp9', 'av1', 'hevc']);
+const A_OK = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+const COPY_OK = new Set(['h264', 'hevc']);
+
+// ───────────────────────── vignettes ─────────────────────────
+const thumbPath = (id, idx) => path.join(THUMBS, `${id}_${idx}.jpg`);
+const thumbQueue = []; const thumbState = new Map(); let thumbBusy = false;
+function wantThumb(id, idx) {
+  const key = id + ':' + idx;
+  if (!HAS_FFMPEG || fs.existsSync(thumbPath(id, idx))) return;
+  const st = thumbState.get(key);
+  if (st === 'queued' || (typeof st === 'number' && Date.now() - st < 180000)) return;
+  thumbState.set(key, 'queued'); thumbQueue.push([id, idx]); pumpThumbs();
+}
+async function pumpThumbs() {
+  if (thumbBusy) return;
+  const job = thumbQueue.shift(); if (!job) return;
+  thumbBusy = true;
+  const [id, idx] = job, key = id + ':' + idx;
+  try {
+    if (!lib.titles[id] || lib.titles[id].paused) throw new Error('en pause');
+    const info = await probe(id, idx);
+    const at = Math.max(5, Math.min(info.duration * 0.14, 420));
+    const tmp = thumbPath(id, idx) + '.tmp.jpg';
+    await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-ss', String(at), '-i', streamUrl(id, idx), '-frames:v', '1', '-vf', "thumbnail=48,scale='min(1280,iw)':-2", '-q:v', '3', '-y', tmp], { timeout: 120000 });
+    await fsp.rename(tmp, thumbPath(id, idx));
+    thumbState.delete(key);
+  } catch { thumbState.set(key, Date.now()); }
+  thumbBusy = false; pumpThumbs();
+}
+// ───────────────────────── fiches (TMDB, facultatif) ─────────────────────────
+async function fetchMeta(id, force = false) {
+  const e = lib.titles[id], key = lib.config.tmdbKey;
+  if (!e || !key || (e.meta && !force) || !e.rawName) return;
+  const m = await tmdbMeta(e.rawName, key);
+  if (m && lib.titles[id]) { lib.titles[id].meta = m; save(); }
+}
+
+// ───────────────────────── sous-titres ─────────────────────────
+
+// ───────────────────────── HTTP ─────────────────────────
+const json = (res, data, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); };
+function body(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > limit) { reject(Object.assign(new Error('fichier trop gros'), { status: 413 })); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function fileOf(id, idx) {
+  const t = await ready(id);
+  const f = t.files[idx];
+  if (!f) throw Object.assign(new Error('fichier inconnu'), { status: 404 });
+  return { t, f };
+}
+
+async function serveStream(req, res, id, idx, download) {
+  const { t, f } = await fileOf(id, idx);
+  const size = f.length;
+  let start = 0, end = size - 1, status = 200;
+  const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = +m[1]; if (m[2]) end = Math.min(+m[2], size - 1); } else { start = Math.max(0, size - +m[2]); }
+    if (start >= size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end(); }
+    status = 206;
+  }
+  const headers = { 'Content-Type': MIME[path.extname(f.name).toLowerCase()] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1, 'Cache-Control': 'no-store' };
+  if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  if (download) headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`;
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  const disk = path.join(t.path, f.path);
+  const s = f.progress === 1 && fs.existsSync(disk) ? fs.createReadStream(disk, { start, end }) : f.createReadStream({ start, end });
+  s.on('error', () => res.destroy());
+  res.on('close', () => s.destroy());
+  s.pipe(res);
+}
+
+async function serveVideo(req, res, id, idx, q) {
+  if (!HAS_FFMPEG) return json(res, { error: 'ffmpeg absent' }, 501);
+  await fileOf(id, idx);
+  const info = await probe(id, idx).catch(() => null);
+  const t = Math.max(0, +q.get('t') || 0), a = Math.max(0, +q.get('a') || 0);
+  const copy = q.get('v') !== 'h264' && info?.video && COPY_OK.has(info.video.codec);
+  const vArgs = copy ? ['-c:v', 'copy', ...(info.video.codec === 'hevc' ? ['-tag:v', 'hvc1'] : [])]
+    : HW_H264 ? ['-c:v', 'h264_videotoolbox', '-b:v', '7M', '-vf', "scale='min(1920,iw)':-2,format=yuv420p", '-g', '48']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-vf', "scale='min(1920,iw)':-2,format=yuv420p", '-g', '48'];
+  const args = ['-hide_banner', '-loglevel', 'error', ...(t > 0 ? ['-ss', String(t)] : []), '-i', streamUrl(id, idx), '-map', '0:v:0', '-map', `0:a:${a}?`, ...vArgs, '-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-sn', '-dn', '-map_chapters', '-1', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
+  const p = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let sent = false, err = '';
+  p.stderr.on('data', d => { if (err.length < 2000) err += d; });
+  p.stdout.once('data', () => { sent = true; res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' }); });
+  p.stdout.on('data', d => { if (!res.write(d)) { p.stdout.pause(); res.once('drain', () => p.stdout.resume()); } });
+  p.on('close', () => { if (!sent) { if (err) console.error('[ffmpeg]', err.trim().split('\n').pop()); json(res, { error: 'conversion impossible' }, 500); } else res.end(); });
+  p.on('error', () => res.destroy());
+  res.on('close', () => p.kill('SIGKILL'));
+}
+
+async function api(req, res, url) {
+  const seg = url.pathname.split('/').filter(Boolean).slice(1); // sans "api"
+  const q = url.searchParams, M = req.method;
+  const [a, id, c, d, e2] = seg;
+  const idx = +c;
+
+  if (a === 'library' && M === 'GET') {
+    const titles = Object.values(lib.titles).map(summary).sort((x, y) => y.addedAt - x.addedAt);
+    for (const t of titles) if (t.ready && !t.paused && t.files[0] && !t.files[0].thumb) wantThumb(t.id, t.files[0].idx);
+    return json(res, { titles, ffmpeg: HAS_FFMPEG, tmdb: !!lib.config.tmdbKey });
+  }
+  if (a === 'torrents' && M === 'POST' && !id) {
+    const ct = req.headers['content-type'] || '';
+    let src;
+    if (ct.includes('json')) {
+      src = String(JSON.parse((await body(req, 1 << 20)).toString()).magnet || '').trim();
+      if (!/^magnet:\?/i.test(src) && !/^[0-9a-f]{40}$/i.test(src)) return json(res, { error: 'Colle un lien magnet (il commence par « magnet:? ») ou dépose un fichier .torrent.' }, 400);
+    } else src = await body(req, 12 << 20);
+    try { return json(res, { id: await addNew(src) }); } catch (err) { return json(res, { error: 'Torrent illisible : ' + err.message }, 400); }
+  }
+  if (a === 'config' && M === 'POST') {
+    const j = JSON.parse((await body(req, 1 << 16)).toString());
+    lib.config.tmdbKey = String(j.tmdbKey || '').trim().slice(0, 80); save();
+    if (lib.config.tmdbKey) for (const k of Object.keys(lib.titles)) fetchMeta(k, true).catch(() => {});
+    return json(res, { ok: true });
+  }
+  if (!lib.titles[id]) return json(res, { error: 'titre inconnu' }, 404);
+  const entry = lib.titles[id];
+
+  if (a === 'torrents') {
+    if (M === 'DELETE') { await removeTitle(id); return json(res, { ok: true }); }
+    if (M === 'POST' && c === 'pause') { entry.paused = true; await stop(id); save(); return json(res, { ok: true }); }
+    if (M === 'POST' && c === 'resume') { entry.paused = false; start(id); save(); return json(res, { ok: true }); }
+    if (M === 'POST' && c === 'mylist') { entry.myList = !entry.myList; save(); return json(res, { myList: entry.myList }); }
+  }
+  if (a === 'stream' || a === 'download') return serveStream(req, res, id, idx, a === 'download');
+  if (a === 'video') return serveVideo(req, res, id, idx, q);
+  if (a === 'play') {
+    await fileOf(id, idx);
+    const info = await probe(id, idx).catch(() => null);
+    const ext = path.extname(entry.files[idx].name).toLowerCase();
+    const direct = !HAS_FFMPEG || (DIRECT_EXT.has(ext) && (!info || ((!info.video || V_OK.has(info.video.codec)) && (!info.audio.length || A_OK.has(info.audio[0].codec)))));
+    const s = summary(entry); const pos = s.files.findIndex(f => f.idx === idx);
+    return json(res, {
+      mode: direct ? 'direct' : 'convert', copy: !!(info?.video && COPY_OK.has(info.video.codec)), duration: info?.duration || 0,
+      audio: (info?.audio || []).map(x => ({ n: x.n, label: [langName(x.lang) || 'Piste ' + (x.n + 1), x.title && x.title !== langName(x.lang) && x.title.length <= 24 ? x.title : '', x.channels > 2 ? x.channels === 6 ? '5.1' : x.channels + ' canaux' : ''].filter(Boolean).join(' · ') })),
+      subs: subList(entry, idx, info), title: s.name, kind: s.kind, file: s.files[pos] || null, next: s.kind === 'series' ? s.files[pos + 1] || null : null, episodes: s.kind === 'series' ? s.files : [], resume: entry.watch?.[idx]?.t || 0,
+    });
+  }
+  if (a === 'keyframe') {
+    const t = Math.max(0, +q.get('t') || 0);
+    if (!HAS_FFMPEG || t === 0) return json(res, { t });
+    try {
+      const out = (await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-read_intervals', `${t}%+#1`, '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', streamUrl(id, idx)], { timeout: 25000 })).toString();
+      const k = parseFloat(out.split('\n')[0]);
+      return json(res, { t: isFinite(k) && k >= 0 && k <= t + 1 ? k : t });
+    } catch { return json(res, { t }); }
+  }
+  if (a === 'progress' && M === 'POST') {
+    const j = JSON.parse((await body(req, 4096)).toString());
+    (entry.watch ||= {})[idx] = { t: Math.max(0, +j.t || 0), d: Math.max(0, +j.d || 0), at: Date.now() }; save();
+    return json(res, { ok: true });
+  }
+  if (a === 'thumb') {
+    const f = thumbPath(id, idx);
+    if (fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' }); return fs.createReadStream(f).pipe(res); }
+    if (!entry.paused && entry.files) wantThumb(id, idx);
+    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store' });
+    return res.end(placeholder(entry.rawName || id));
+  }
+  if (a === 'subs') {
+    if (M === 'POST') {
+      const name = String(q.get('name') || 'sous-titres.srt'); const ext = path.extname(name).toLowerCase();
+      if (!SUB_EXT.has(ext)) return json(res, { error: 'Formats acceptés : .srt, .vtt, .ass' }, 400);
+      const vtt = await toVtt(await body(req, 8 << 20), ext);
+      if (!/-->/.test(vtt)) return json(res, { error: 'Ce fichier ne contient aucun sous-titre lisible.' }, 400);
+      const sid = Date.now().toString(36);
+      await fsp.writeFile(path.join(SUBS, `${id}_${idx}_u${sid}.vtt`), vtt);
+      ((entry.subs ||= {})[idx] ||= []).unshift({ id: sid, label: path.basename(name, ext) }); save();
+      return json(res, { key: 'u/' + sid, label: path.basename(name, ext) });
+    }
+    if (M === 'DELETE' && d === 'u') {
+      entry.subs[idx] = (entry.subs?.[idx] || []).filter(x => x.id !== e2); save();
+      if (/^[a-z0-9]+$/.test(e2 || '')) await fsp.rm(path.join(SUBS, `${id}_${idx}_u${e2}.vtt`), { force: true });
+      return json(res, { ok: true });
+    }
+    const send = text => { res.writeHead(200, { 'Content-Type': MIME['.vtt'], 'Cache-Control': 'no-store' }); res.end(text); };
+    if (d === 'u') {
+      if (!/^[a-z0-9]+$/.test(e2 || '')) return json(res, { error: 'introuvable' }, 404);
+      return send(await fsp.readFile(path.join(SUBS, `${id}_${idx}_u${e2}.vtt`), 'utf8'));
+    }
+    if (d === 'f') {
+      const { f } = await fileOf(id, +e2);
+      if (!SUB_EXT.has(path.extname(f.name).toLowerCase()) || f.length > 8 << 20) return json(res, { error: 'introuvable' }, 404);
+      return send(await toVtt(Buffer.from(await f.arrayBuffer()), path.extname(f.name).toLowerCase()));
+    }
+    if (d === 'e') {
+      const n = +e2, cache = path.join(SUBS, `${id}_${idx}_e${n}.vtt`);
+      if (fs.existsSync(cache)) return send(await fsp.readFile(cache, 'utf8'));
+      if (!HAS_FFMPEG) return json(res, { error: 'ffmpeg absent' }, 501);
+      await fileOf(id, idx);
+      res.writeHead(200, { 'Content-Type': MIME['.vtt'], 'Cache-Control': 'no-store' });
+      const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', streamUrl(id, idx), '-map', `0:${n}`, '-f', 'webvtt', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const parts = [];
+      p.stdout.on('data', x => { parts.push(x); res.write(x); });
+      p.on('close', code => { res.end(); if (code === 0 && parts.length) fsp.writeFile(cache, Buffer.concat(parts)).catch(() => {}); });
+      res.on('close', () => { if (p.exitCode === null) p.kill('SIGKILL'); });
+      return;
+    }
+  }
+  json(res, { error: 'route inconnue' }, 404);
+}
+
+if (!lib.config.key) { lib.config.key = crypto.randomBytes(18).toString('base64url'); try { fs.writeFileSync(LIB_FILE, JSON.stringify(lib)); } catch {} }
+const KEY = lib.config.key;
+const sameKey = k => k.length === KEY.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(KEY));
+const isLocal = req => !req.headers['cf-connecting-ip'] && !req.headers['x-forwarded-for'] && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.host || '');
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://x');
+    // Une autre page web ne doit pas pouvoir piloter l'appli : on refuse les requêtes venues d'un autre site.
+    const origin = req.headers.origin;
+    if (origin && req.method !== 'GET' && req.method !== 'HEAD') {
+      let host = ''; try { host = new URL(origin).host; } catch {}
+      if (host !== req.headers.host && host !== req.headers['x-forwarded-host']) return json(res, { error: 'origine refusée' }, 403);
+    }
+    // Hors de cet ordinateur (tunnel, autre appareil du réseau) : il faut le lien privé, gardé ensuite dans un cookie.
+    if (!isLocal(req)) {
+      const k = url.searchParams.get('k'), ck = /(?:^|;\s*)vk=([^;]+)/.exec(req.headers.cookie || '')?.[1];
+      if (k && sameKey(k)) { res.writeHead(302, { 'Set-Cookie': `vk=${KEY}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`, Location: '/' }); return res.end(); }
+      if (!ck || !sameKey(ck)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Accès privé. Ouvre le lien complet donné par le script « acces-a-distance ».'); }
+    } else if (url.pathname === '/api/key') return json(res, { key: KEY });
+    if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    let rel = decodeURIComponent(url.pathname);
+    if (rel === '/' || !path.extname(rel)) rel = '/index.html';
+    const file = path.join(PUBLIC, path.normalize(rel));
+    if (!file.startsWith(PUBLIC + path.sep)) { res.writeHead(403); return res.end(); }
+    const data = await fsp.readFile(file).catch(() => null);
+    if (!data) { res.writeHead(404); return res.end('Introuvable'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': file.includes('fonts') ? 'public, max-age=604800' : 'no-cache' });
+    res.end(data);
+  } catch (e) {
+    if (!res.headersSent) json(res, { error: e.message || 'erreur' }, e.status || 500); else res.destroy();
+  }
+});
+server.on('error', e => { console.error(e.code === 'EADDRINUSE' ? `\n  VALFLIX tourne déjà : ouvre http://localhost:${PORT}\n` : e.message); process.exit(1); });
+server.listen(PORT, HOST, () => {
+  console.log(`\n  VALFLIX est lancé → http://localhost:${PORT}\n  Téléchargements : ${DL}\n  ffmpeg : ${HAS_FFMPEG ? 'oui' : 'NON (seuls les fichiers .mp4/.webm seront lisibles)'}\n`);
+  if (HOST !== '127.0.0.1' && HOST !== 'localhost') {
+    const ip = Object.values(os.networkInterfaces()).flat().find(n => n && n.family === 'IPv4' && !n.internal)?.address;
+    if (ip) console.log(`  Autres appareils du même Wi-Fi → http://${ip}:${PORT}/?k=${KEY}\n`);
+  }
+  for (const e of Object.values(lib.titles)) if (!e.paused) { try { start(e.id); } catch (err) { console.error(err.message); } }
+});
+process.on('uncaughtException', e => console.error('[erreur]', e.message));
+process.on('unhandledRejection', e => console.error('[erreur]', e?.message || e));
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const [id, t] of active) if (lib.titles[id]) lib.titles[id].progress = t.progress; try { fs.writeFileSync(LIB_FILE, JSON.stringify(lib)); } catch {} process.exit(0); });
