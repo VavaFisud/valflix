@@ -91,7 +91,8 @@ async function start(T, autoplay = true) {
     v.src = `/api/video/${s.id}/${s.idx}?t=${k.toFixed(3)}&a=${s.audio}${s.h264 ? '&v=h264' : ''}`;
   }
   v.playbackRate = s.rate;
-  if (autoplay) v.play().catch(() => {});
+  // Si le navigateur refuse le démarrage automatique, on montre le bouton lecture.
+  if (autoplay) v.play().catch(() => { if (S === s && v.paused) $('[data-a=toggle]', root).innerHTML = I.play; });
 }
 function seek(T) {
   const s = S, v = V(), d = dur();
