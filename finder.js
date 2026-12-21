@@ -136,15 +136,21 @@ async function keep(key, ms, fn) {
 const tmdbUrl = (path, key, extra = {}) => `${TMDB}${path}?${new URLSearchParams({ api_key: key, language: 'fr-FR', ...extra })}`;
 const yearOf = v => +String(v || '').slice(0, 4) || null;
 
+const brief = v => { v = String(v || '').replace(/\s+/g, ' ').trim(); return v.length > 230 ? v.slice(0, 228).replace(/\s+\S*$/, '') + '…' : v; };
+function tmdbItem(x, forced) {
+  const type = forced || (x.media_type === 'tv' ? 'series' : 'movie');
+  return { key: (type === 'movie' ? 'm' : 's') + x.id, type, name: x.title || x.name, year: yearOf(x.release_date || x.first_air_date), image: x.backdrop_path ? `${TIMG}w500${x.backdrop_path}` : `${TIMG}w342${x.poster_path}`, overview: brief(x.overview), rating: x.vote_average ? Math.round(x.vote_average * 10) : null };
+}
 async function tmdbSearch(q, key) {
   const j = await getJson(tmdbUrl('/search/multi', key, { query: q, include_adult: 'false' }));
   return (j.results || []).filter(x => (x.media_type === 'movie' || x.media_type === 'tv') && (x.backdrop_path || x.poster_path)).slice(0, 18)
-    .map(x => ({ key: (x.media_type === 'movie' ? 'm' : 's') + x.id, type: x.media_type === 'movie' ? 'movie' : 'series', name: x.title || x.name, year: yearOf(x.release_date || x.first_air_date), image: x.backdrop_path ? `${TIMG}w500${x.backdrop_path}` : `${TIMG}w342${x.poster_path}` }));
+    .map(x => tmdbItem(x));
 }
+const cineItem = (m, type) => ({ key: `${m.id}.${type[0]}`, type, name: m.name, year: yearOf(m.releaseInfo), image: `${MH}/background/small/${m.id}/img`, overview: brief(m.description), rating: +m.imdbRating ? Math.round(+m.imdbRating * 10) : null });
 async function cineSearch(q) {
   const one = async type => { try { return ((await getJson(`https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(q)}.json`)).metas || []).filter(m => /^tt\d+$/.test(m.id) && m.poster && m.releaseInfo).slice(0, 10); } catch { return []; } };
   const [films, series] = await Promise.all([one('movie'), one('series')]), out = [];
-  for (let i = 0; i < 10; i++) for (const [list, type] of [[films, 'movie'], [series, 'series']]) if (list[i]) out.push({ key: `${list[i].id}.${type[0]}`, type, name: list[i].name, year: yearOf(list[i].releaseInfo), image: `${MH}/background/small/${list[i].id}/img` });
+  for (let i = 0; i < 10; i++) for (const [list, type] of [[films, 'movie'], [series, 'series']]) if (list[i]) out.push(cineItem(list[i], type));
   return out.slice(0, 18);
 }
 export async function catalog(query, tmdbKey) {
@@ -203,4 +209,55 @@ export async function metaByImdb(imdb, tmdbKey, series) {
     if (i) return { title: i.name, overview: i.overview, year: i.year, backdrop: i.backdrop, rating: i.rating, genres: i.genres };
   }
   return null;
+}
+
+// ───────────────────────── rangées de l'accueil et des pages Films / Séries ─────────────────────────
+// Seuils de votes : sans eux, les rangées se remplissent de titres que personne ne connaît.
+const TV_OFF = { without_genres: '10763,10764,10766,10767' }; // pas de journaux, télé-réalité, feuilletons, débats
+const filmsBy = (sort, votes, extra = {}) => ['/discover/movie', { sort_by: sort, 'vote_count.gte': String(votes), ...extra }];
+const tvBy = (sort, votes, extra = {}) => ['/discover/tv', { sort_by: sort, 'vote_count.gte': String(votes), ...TV_OFF, ...extra }];
+const movieGenre = id => filmsBy('popularity.desc', 1000, { with_genres: String(id) }), tvGenre = id => tvBy('popularity.desc', 700, { with_genres: String(id), 'first_air_date.gte': '2008-01-01' });
+const FILMS_POP = filmsBy('popularity.desc', 1000), FILMS_TOP = filmsBy('vote_average.desc', 5000), TV_POP = tvBy('popularity.desc', 1500, { 'first_air_date.gte': '2016-01-01' }), TV_TOP = tvBy('vote_average.desc', 1500);
+const SHELVES = {
+  home: [['Tendances de la semaine', '/trending/all/week'], ['Films populaires', ...FILMS_POP], ['Séries populaires', ...TV_POP], ['Films les mieux notés', ...FILMS_TOP], ['Séries les mieux notées', ...TV_TOP], ['Films d\'action', ...movieGenre(28)], ['Comédies', ...movieGenre(35)]],
+  films: [['Films du moment', '/trending/movie/week'], ['Populaires', ...FILMS_POP], ['Les mieux notés', ...FILMS_TOP], ['Action', ...movieGenre(28)], ['Comédie', ...movieGenre(35)], ['Science-fiction', ...movieGenre(878)], ['Thriller', ...movieGenre(53)], ['Animation', ...movieGenre(16)], ['Horreur', ...movieGenre(27)], ['Drame', ...movieGenre(18)]],
+  series: [['Séries du moment', '/trending/tv/week'], ['Populaires', ...TV_POP], ['Les mieux notées', ...TV_TOP], ['Drame', ...tvGenre(18)], ['Comédie', ...tvGenre(35)], ['Crime', ...tvGenre(80)], ['Science-fiction et fantastique', ...tvGenre(10765)], ['Action et aventure', ...tvGenre(10759)], ['Animation', ...tvGenre(16)]],
+};
+const CINE = {
+  home: [['Films du moment', 'movie', ''], ['Séries du moment', 'series', ''], ['Films d\'action', 'movie', 'Action'], ['Comédies', 'movie', 'Comedy']],
+  films: [['Films du moment', 'movie', ''], ['Action', 'movie', 'Action'], ['Comédie', 'movie', 'Comedy'], ['Science-fiction', 'movie', 'Sci-Fi'], ['Thriller', 'movie', 'Thriller'], ['Animation', 'movie', 'Animation'], ['Horreur', 'movie', 'Horror'], ['Drame', 'movie', 'Drama']],
+  series: [['Séries du moment', 'series', ''], ['Drame', 'series', 'Drama'], ['Comédie', 'series', 'Comedy'], ['Crime', 'series', 'Crime'], ['Science-fiction', 'series', 'Sci-Fi'], ['Action', 'series', 'Action'], ['Animation', 'series', 'Animation']],
+};
+// Un même titre ne revient pas dans chaque rangée, sauf si la rangée deviendrait trop courte.
+function spread(rows) {
+  const seen = new Set();
+  return rows.filter(r => r.items.length >= 6).map(r => {
+    const fresh = r.items.filter(x => !seen.has(x.key)), items = fresh.length >= 10 ? fresh : r.items;
+    for (const x of items) seen.add(x.key);
+    return { title: r.title, items };
+  });
+}
+export async function browse(page, tmdbKey) {
+  if (!SHELVES[page]) return [];
+  return keep(`browse:${tmdbKey ? 1 : 0}:${page}`, 6 * 3600000, async () => {
+    let rows = [];
+    if (tmdbKey) {
+      rows = (await Promise.all(SHELVES[page].map(async ([title, path, extra]) => {
+        try {
+          const forced = path.includes('/movie') ? 'movie' : path.includes('/tv') ? 'series' : null;
+          const j = await getJson(tmdbUrl(path, tmdbKey, { include_adult: 'false', ...extra }));
+          return { title, items: (j.results || []).filter(x => x.backdrop_path && (forced || x.media_type === 'movie' || x.media_type === 'tv')).map(x => tmdbItem(x, forced)) };
+        } catch { return { title, items: [] }; }
+      }))).filter(r => r.items.length);
+    }
+    if (!rows.length) {
+      rows = (await Promise.all(CINE[page].map(async ([title, type, genre]) => {
+        try { return { title, items: ((await getJson(`https://v3-cinemeta.strem.io/catalog/${type}/top${genre ? '/genre=' + genre : ''}.json`)).metas || []).filter(m => /^tt\d+$/.test(m.id) && m.poster).slice(0, 24).map(m => cineItem(m, type)) }; }
+        catch { return { title, items: [] }; }
+      }))).filter(r => r.items.length);
+    }
+    rows = spread(rows);
+    if (!rows.length) throw new Error('catalogue vide');
+    return rows;
+  });
 }

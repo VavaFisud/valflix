@@ -10,7 +10,7 @@ import os from 'node:os';
 import WebTorrent from 'webtorrent';
 import { VIDEO_EXT, SUB_EXT, parseName, videosOf, buildSummary, placeholder, tmdbMeta, toVtt, subList, langName } from './public/shared.js';
 import { speechTrack, parseCues, align } from './subsync.js';
-import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb } from './finder.js';
+import { searchTorrents, imdbHint, SUB_LANGS, findImdb, listSubs, fetchSub, retime, catalog, titleInfo, versionsFor, metaByImdb, browse } from './finder.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DATA = process.env.VALFLIX_DATA || path.join(ROOT, 'data');
@@ -519,9 +519,10 @@ async function api(req, res, url) {
     const data = await searchTorrents(q.get('q')), free = await freeBytes();
     return json(res, { source: data.source, results: data.results.map(r => ({ ...r, have: !!lib.titles[r.hash], fits: free - r.size >= MIN_FREE })) });
   }
-  if ((a === 'catalog' || a === 'title') && M === 'GET') {
+  if ((a === 'catalog' || a === 'title' || a === 'browse') && M === 'GET') {
     if (!boss && !me.canAdd) return deny(res, 'Ton profil ne peut pas ajouter de titres.');
     const down = () => json(res, { error: 'Le catalogue ne répond pas pour l\'instant. Réessaie dans une minute.' }, 502);
+    if (a === 'browse') { try { return json(res, { rows: await browse(q.get('page'), lib.config.tmdbKey) }); } catch { return down(); } }
     if (a === 'catalog') { try { return json(res, { items: await catalog(q.get('q'), lib.config.tmdbKey) }); } catch { return down(); } }
     const info = await titleInfo(q.get('key'), lib.config.tmdbKey).catch(() => undefined);
     if (info === undefined) return down();

@@ -18,6 +18,36 @@ const fallbackImg = name => 'data:image/svg+xml,' + encodeURIComponent(placehold
 // Une image du catalogue qui manque est remplacée par l'image d'attente du titre.
 document.addEventListener('error', e => { const i = e.target; if (i.tagName === 'IMG' && i.dataset.fb != null && !i.dataset.failed) { i.dataset.failed = 1; i.src = fallbackImg(i.dataset.fb); } }, true);
 
+// Rangées du catalogue sur l'accueil et les pages Films / Séries (tendances, populaires, genres).
+const shelves = {}, catItems = new Map();
+const remember = list => { for (const x of list) catItems.set(x.key, x); return list; };
+const skeleton = `<section class="row skel"><h2><i></i></h2><div class="skel-track">${'<span class="card"></span>'.repeat(6)}</div></section>`.repeat(2);
+function shelfRows(page) {
+  const s = shelves[page];
+  if (s?.state === 'err') return '';
+  if (s?.state !== 'done') return skeleton;
+  const mine = new Set(store.lib.titles.map(t => `${t.name.toLowerCase()}|${t.year || ''}`));
+  return s.rows.map(r => row(r.title, r.items.filter(x => !mine.has(`${x.name.toLowerCase()}|${x.year || ''}`)), catCard)).join('');
+}
+function shelf(page) {
+  if (!loaded || !canFind()) return '';
+  if (!shelves[page]) loadShelf(page);
+  return `<div class="rows shelf" data-shelf="${page}">${shelfRows(page)}</div>`;
+}
+async function loadShelf(page) {
+  const s = shelves[page] = { state: 'wait', rows: [] };
+  try { s.rows = (await call('GET', '/api/browse?page=' + page)).rows; for (const r of s.rows) remember(r.items); s.state = 'done'; }
+  catch { s.state = 'err'; setTimeout(() => { if (shelves[page] === s) delete shelves[page]; }, 60000); }
+  const el = $(`[data-shelf="${page}"]`, app);
+  if (el) { el.innerHTML = shelfRows(page); $$('.track', el).forEach(syncArrows); }
+}
+function catHoverHTML(x) {
+  const meta = [x.rating ? `<span class="match">Note ${x.rating} %</span>` : '', x.type === 'series' ? 'Série' : 'Film', x.year || ''].filter(Boolean);
+  return `<div class="hc-img" data-cat="${esc(x.key)}"><img src="${esc(x.image || fallbackImg(x.name))}" data-fb="${esc(x.name)}" alt=""><span class="card-name">${esc(x.name)}</span></div>
+  <div class="hc-body"><div class="hc-actions"><button class="rb primary" data-cat="${esc(x.key)}" data-tip="Ajouter" aria-label="Ajouter">${I.add}</button><button class="rb" data-cat="${esc(x.key)}" data-tip="Plus d'infos" aria-label="Plus d'infos">${I.down}</button></div>
+  <div class="meta">${meta.map(m => `<span>${m}</span>`).join('')}</div>${x.overview ? `<p class="hc-desc">${esc(x.overview)}</p>` : ''}</div>`;
+}
+
 const catCard = x => `<a class="card cat" href="#" data-cat="${esc(x.key)}" draggable="false" aria-label="${esc(x.name)}"><img src="${esc(x.image || fallbackImg(x.name))}" data-fb="${esc(x.name)}" alt="" loading="lazy"><span class="card-name">${esc(x.name)}</span><span class="tag dark">${x.type === 'series' ? 'Série' : 'Film'}${x.year ? ' · ' + x.year : ''}</span></a>`;
 // Une ligne par torrent. mode 'raw' : le nom du film en titre ; dans une fiche : ce qui distingue les versions entre elles.
 function versionRow(r, mode) {
@@ -55,7 +85,7 @@ function webSearch(q, now) {
 }
 async function runWeb() {
   const seq = ++webSeq, q = web.q;
-  try { const r = await call('GET', '/api/catalog?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { state: 'done', items: r.items }); }
+  try { const r = await call('GET', '/api/catalog?q=' + encodeURIComponent(q)); if (seq !== webSeq) return; Object.assign(web, { state: 'done', items: remember(r.items) }); }
   catch (e) { if (seq !== webSeq) return; Object.assign(web, { state: 'err', err: e.message }); }
   paintWeb();
   if (!web.items.length) runRaw(); // rien au catalogue : on montre directement les torrents
@@ -112,7 +142,7 @@ function renderCat() {
 }
 async function openCat(key) {
   hideHover(); detail = null;
-  const mine = cat = { key, item: web.items.find(x => x.key === key), state: 'wait', results: [], season: '', source: '', error: '' };
+  const mine = cat = { key, item: catItems.get(key), state: 'wait', results: [], season: '', source: '', error: '' };
   renderCat();
   try { const r = await call('GET', '/api/title?key=' + encodeURIComponent(key)); if (cat !== mine) return; Object.assign(cat, { state: 'done', info: r.info, results: r.results, source: r.source, error: r.error }); }
   catch (e) { if (cat !== mine) return; Object.assign(cat, { state: 'err', error: e.message }); }
@@ -147,7 +177,7 @@ function card(t) {
   else if (isRecent(t)) extra = '<span class="tag">Ajout récent</span>';
   return `<a class="card" href="#" data-id="${t.id}" draggable="false" aria-label="${esc(t.name)}"><img src="${esc(cover(t, f))}" alt="" loading="lazy"><span class="card-name">${esc(t.name)}</span>${extra}</a>`;
 }
-const row = (title, list) => (list.length ? `<section class="row"><h2>${esc(title)}</h2><button class="arrow l" aria-label="Voir les titres précédents" disabled><span>${I.left}</span></button><div class="track">${list.map(card).join('')}</div><button class="arrow r" aria-label="Voir plus de titres"><span>${I.right}</span></button></section>` : '');
+const row = (title, list, make = card) => (list.length ? `<section class="row"><h2>${esc(title)}</h2><button class="arrow l" aria-label="Voir les titres précédents" disabled><span>${I.left}</span></button><div class="track">${list.map(x => make(x)).join('')}</div><button class="arrow r" aria-label="Voir plus de titres"><span>${I.right}</span></button></section>` : '');
 const dot = '<i></i>';
 
 function billboard(t) {
@@ -178,7 +208,8 @@ const emptyBoard = () => `<section class="billboard empty"><div class="empty-in"
 const emptyGuest = () => `<section class="billboard empty"><div class="empty-in"><div class="treatment">Rien à regarder pour l'instant</div><p>La bibliothèque est vide. Les titres ajoutés par l'administrateur apparaîtront ici.</p></div></section>`;
 
 function home(titles) {
-  if (!titles.length) return `<div class="top-wrap">${store.lib.canAdd === false ? emptyGuest() : emptyBoard()}</div>`;
+  const sh = shelf('home');
+  if (!titles.length) return `<div class="top-wrap">${store.lib.canAdd === false ? emptyGuest() : emptyBoard()}</div>${sh}`;
   const byWatch = [...titles].filter(t => t.files.some(f => started(f) || (t.kind === 'series' && f.at))).sort((a, b) => Math.max(...b.files.map(f => f.at)) - Math.max(...a.files.map(f => f.at)));
   const feat = byWatch.find(t => started(nextFile(t))) || titles.find(t => t.ready && t.files.length) || titles[0];
   const rows = [row('Reprendre la lecture', byWatch), row('Ma liste', titles.filter(t => t.myList)), row('Ajouts récents', titles), row('En cours de téléchargement', titles.filter(t => !t.done))];
@@ -188,10 +219,16 @@ function home(titles) {
   for (const t of titles) for (const g of t.genres || []) (genres[g] ||= []).push(t);
   for (const [g, list] of Object.entries(genres)) if (list.length > 1) rows.push(row(g, list));
   rows.push(row('Déjà vus', titles.filter(t => t.files.length && t.files.every(watched))));
-  return `<div class="top-wrap">${billboard(feat)}</div><div class="rows">${rows.join('')}</div>`;
+  return `<div class="top-wrap">${billboard(feat)}</div><div class="rows${sh ? ' joined' : ''}">${rows.join('')}</div>${sh}`;
 }
 function gridPage(title, list, emptyMsg, sub = '') {
   return `<div class="page"><h1>${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}${list.length ? `<div class="grid">${list.map(card).join('')}</div>` : `<div class="nothing">${emptyMsg}</div>`}</div>`;
+}
+// Pages Séries et Films : ce que tu as déjà, puis les rangées du catalogue.
+function kindPage(title, list, page, emptyMsg) {
+  const sh = shelf(page);
+  if (!sh) return gridPage(title, list, emptyMsg);
+  return `<div class="page slim"><h1>${esc(title)}</h1></div><div class="rows joined">${row('Dans ta bibliothèque', list)}</div>${sh}`;
 }
 function downloads(titles) {
   const rows = titles.map(t => {
@@ -208,8 +245,8 @@ function render() {
   $$('#nav a').forEach(a => a.classList.toggle('on', a.dataset.r === r.name));
   hideHover();
   const add = '<button data-act="add">Ajouter un torrent</button>';
-  if (r.name === 'series') app.innerHTML = gridPage('Séries', titles.filter(t => t.kind === 'series'), 'Aucune série dans ta bibliothèque. ' + add);
-  else if (r.name === 'films') app.innerHTML = gridPage('Films', titles.filter(t => t.kind === 'movie'), 'Aucun film dans ta bibliothèque. ' + add);
+  if (r.name === 'series') app.innerHTML = kindPage('Séries', titles.filter(t => t.kind === 'series'), 'series', 'Aucune série dans ta bibliothèque. ' + add);
+  else if (r.name === 'films') app.innerHTML = kindPage('Films', titles.filter(t => t.kind === 'movie'), 'films', 'Aucun film dans ta bibliothèque. ' + add);
   else if (r.name === 'liste') app.innerHTML = gridPage('Ma liste', titles.filter(t => t.myList), 'Ta liste est vide. Ajoute un titre avec le bouton + de sa fiche.');
   else if (r.name === 'telechargements') app.innerHTML = downloads(titles);
   else if (r.name === 'search') {
@@ -265,13 +302,14 @@ function hoverHTML(t) {
   </div><div class="meta">${meta.map(m => `<span>${m}</span>`).join('')}</div><div class="tags">${tags.map(x => `<span>${x}</span>`).join(dot)}</div></div>`;
 }
 function showHover(el) {
-  const t = titleOf(el.dataset.id); if (!t || !el.isConnected) return;
+  const x = el.dataset.cat ? catItems.get(el.dataset.cat) : null, t = x ? null : titleOf(el.dataset.id);
+  if ((!t && !x) || !el.isConnected) return;
   const r = el.getBoundingClientRect(), pad = Math.max(16, Math.min(60, innerWidth * 0.0334));
   const W = Math.min(Math.round(r.width * 1.5), innerWidth - 2 * pad);
   let left = r.left + r.width / 2 - W / 2, origin = 'center';
   if (left < pad) { left = Math.max(pad, r.left); origin = 'left'; } else if (left + W > innerWidth - pad) { left = Math.min(innerWidth - pad - W, r.right - W); origin = 'right'; }
-  hc.innerHTML = hoverHTML(t); hc.style.width = W + 'px'; hc.style.left = left + scrollX + 'px';
-  hc.style.animation = 'none'; hc.hidden = false; hoverId = t.id;
+  hc.innerHTML = x ? catHoverHTML(x) : hoverHTML(t); hc.style.width = W + 'px'; hc.style.left = left + scrollX + 'px';
+  hc.style.animation = 'none'; hc.hidden = false; hoverId = x ? 'cat:' + x.key : t.id;
   hc.style.top = r.top + scrollY + r.height / 2 - hc.offsetHeight / 2 + 'px';
   hc.style.transformOrigin = origin + ' center';
   void hc.offsetWidth; hc.style.animation = '';
@@ -279,7 +317,7 @@ function showHover(el) {
 if (canHover) {
   app.addEventListener('mouseover', e => {
     const c = e.target.closest('.card');
-    if (!c || c.dataset.id === hoverId) return;
+    if (!c || (c.dataset.id || 'cat:' + c.dataset.cat) === hoverId) return;
     clearTimeout(hoverTimer); hoverTimer = setTimeout(() => showHover(c), 480);
   });
   app.addEventListener('mouseout', e => { if (e.target.closest('.card') && !e.relatedTarget?.closest?.('.card, #hovercard')) clearTimeout(hoverTimer); });
@@ -367,12 +405,13 @@ function play(id, idx) {
 }
 document.addEventListener('click', async e => {
   if (isPlayerOpen()) return;
-  const el = e.target.closest('[data-play],[data-info],[data-mylist],[data-toggle],[data-del],[data-del-ok],[data-close],[data-act],[data-web],.card,.arrow,.overlay');
+  const el = e.target.closest('[data-play],[data-info],[data-mylist],[data-toggle],[data-del],[data-del-ok],[data-close],[data-act],[data-web],[data-cat],.card,.arrow,.overlay');
   if (!$('.profile').contains(e.target)) { $('.profile').classList.remove('open'); $('.profile .menu').hidden = true; }
   if (!el) return;
   const d = el.dataset;
   if (el.matches('.overlay')) { if (e.target === el) { closeDetail(); closeDialog(); } return; }
-  if (el.matches('.card')) { e.preventDefault(); return d.cat ? openCat(d.cat) : openDetail(d.id); }
+  if (d.cat) { e.preventDefault(); return openCat(d.cat); }
+  if (el.matches('.card')) { e.preventDefault(); return openDetail(d.id); }
   if (el.matches('.arrow')) { const tr = $('.track', el.parentElement); return tr.scrollBy({ left: (el.classList.contains('l') ? -1 : 1) * (tr.clientWidth - 2 * parseFloat(getComputedStyle(tr).paddingLeft) + 8), behavior: 'smooth' }); }
   if ('close' in d) { closeDetail(); return closeDialog(); }
   if (d.play) return play(d.play, d.idx);
