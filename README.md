@@ -27,6 +27,18 @@ Il faut Node.js (https://nodejs.org) et, pour lire les fichiers .mkv ou .avi, ch
 
 Sur l'ordinateur lui-même, aucun compte ni mot de passe. Depuis l'extérieur, seul le lien privé (il contient une clé) ouvre l'appli ; la clé reste ensuite dans le navigateur.
 
+## Profils
+
+Comme sur Netflix : un profil par personne, chacun avec sa progression de lecture et sa liste. La bibliothèque et les sous-titres importés sont communs.
+
+- Menu en haut à droite → **Gérer les profils** → **Ajouter un profil** (un nom, une couleur).
+- Chaque profil a son **lien d'invitation** : bouton « Copier le lien » dans la fiche du profil. La personne qui l'ouvre arrive directement sur son profil et ne peut pas en changer. À faire depuis l'adresse en ligne de VALFLIX, pas depuis l'ordinateur lui-même.
+- Le premier profil est l'administrateur. Lui seul gère les profils et les paramètres, peut supprimer n'importe quel titre, et peut passer d'un profil à l'autre (écran « Qui est-ce ? » à l'ouverture).
+- Un invité peut ajouter des titres (case à décocher dans sa fiche pour l'interdire) et ne peut supprimer ou mettre en pause que ceux qu'il a ajoutés.
+- « Changer le lien » coupe l'ancien lien d'un profil ; « Supprimer le profil » coupe son accès et efface sa progression.
+
+La version site web (sans serveur) n'a pas de profils : tout y reste dans le navigateur de chacun.
+
 ## Où sont les fichiers
 
 - Vidéos téléchargées : `data/downloads`

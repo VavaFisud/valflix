@@ -1,5 +1,6 @@
 import { I, $, $$, esc, fmtSize, fmtSpeed, fmtDur, fmtEta, pct, store, titleOf, thumb, cover, started, watched, nextFile, epName, call, toast, WEB, media } from './ui.js';
 import { openPlayer, closePlayer, isPlayerOpen, playerDrop } from './player.js';
+import { initProfiles, syncProfiles } from './profiles.js';
 
 const app = $('#app'), hc = $('#hovercard'), modalRoot = $('#modal-root');
 const SINTEL = 'magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent';
@@ -63,8 +64,10 @@ const emptyBoard = () => `<section class="billboard empty"><div class="empty-in"
   ${WEB ? '<p class="web-note">Version site web : tout tourne dans cet onglet, sans serveur. Un navigateur ne peut joindre que les sources WebTorrent ; un torrent classique qui n\'en a aucune ne démarrera pas ici.</p>' : ''}
 </div></section>`;
 
+const emptyGuest = () => `<section class="billboard empty"><div class="empty-in"><div class="treatment">Rien à regarder pour l'instant</div><p>La bibliothèque est vide. Les titres ajoutés par l'administrateur apparaîtront ici.</p></div></section>`;
+
 function home(titles) {
-  if (!titles.length) return `<div class="top-wrap">${emptyBoard()}</div>`;
+  if (!titles.length) return `<div class="top-wrap">${store.lib.canAdd === false ? emptyGuest() : emptyBoard()}</div>`;
   const byWatch = [...titles].filter(t => t.files.some(f => started(f) || (t.kind === 'series' && f.at))).sort((a, b) => Math.max(...b.files.map(f => f.at)) - Math.max(...a.files.map(f => f.at)));
   const feat = byWatch.find(t => started(nextFile(t))) || titles.find(t => t.ready && t.files.length) || titles[0];
   const rows = [row('Reprendre la lecture', byWatch), row('Ma liste', titles.filter(t => t.myList)), row('Ajouts récents', titles), row('En cours de téléchargement', titles.filter(t => !t.done))];
@@ -83,7 +86,7 @@ function downloads(titles) {
   const rows = titles.map(t => {
     const f = nextFile(t);
     return `<div class="dl" data-row="${t.id}"><img src="${esc(cover(t, f))}" alt="" data-info="${t.id}"><div class="dl-main"><b>${esc(t.name)}</b><small><span data-live="${t.id}">${esc(status(t))}</span>${t.size ? ' · ' + fmtSize(t.size) : ''}</small><div class="dl-bar${t.done ? ' done' : ''}"><i data-live-bar="${t.id}" style="width:${pct(t.progress)}%"></i></div></div>
-      <div class="dl-actions"><button class="rb primary" data-play="${t.id}" data-tip="Lecture" aria-label="Lecture" ${f ? '' : 'disabled'}>${I.play}</button>${t.done ? '' : `<button class="rb" data-toggle="${t.id}" data-tip="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}" aria-label="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}">${t.paused ? I.download : I.pause}</button>`}<button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button></div></div>`;
+      <div class="dl-actions"><button class="rb primary" data-play="${t.id}" data-tip="Lecture" aria-label="Lecture" ${f ? '' : 'disabled'}>${I.play}</button>${t.done || t.mine === false ? '' : `<button class="rb" data-toggle="${t.id}" data-tip="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}" aria-label="${t.paused ? 'Reprendre le téléchargement' : 'Mettre en pause'}">${t.paused ? I.download : I.pause}</button>`}${t.mine === false ? '' : `<button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button>`}</div></div>`;
   }).join('');
   return `<div class="page"><h1>Téléchargements</h1>${store.lib.free != null ? `<div class="sub">${fmtSize(store.lib.free)} libres sur ${esc(place())}</div>` : ''}${titles.length ? `<div class="dl-list">${rows}</div>` : '<div class="nothing">Aucun torrent pour l\'instant. <button data-act="add">Ajouter un torrent</button></div>'}</div>`;
 }
@@ -104,7 +107,7 @@ function render() {
   } else app.innerHTML = loaded ? home(titles) : '';
   $$('.track', app).forEach(syncArrows);
 }
-const signature = () => JSON.stringify(store.lib.titles.map(t => [t.id, t.name, t.myList, t.paused, t.done, t.ready, t.backdrop, t.kind, t.overview.length, t.files.map(f => [f.idx, f.thumb, Math.round(f.t / 20), f.at])]));
+const signature = () => (store.lib.me?.id || '') + store.lib.canAdd + JSON.stringify(store.lib.titles.map(t => [t.id, t.name, t.myList, t.paused, t.done, t.ready, t.backdrop, t.kind, t.overview.length, t.files.map(f => [f.idx, f.thumb, Math.round(f.t / 20), f.at])]));
 function live() {
   for (const t of store.lib.titles) {
     const st = status(t);
@@ -115,6 +118,7 @@ function live() {
 }
 async function refresh(force) {
   try { store.lib = await call('GET', '/api/library'); } catch { return; }
+  syncProfiles();
   const nt = store.lib.notice;
   if (nt && sessionStorage.getItem('vf-notice') !== String(nt.at)) { sessionStorage.setItem('vf-notice', nt.at); toast(nt.text); }
   loaded = true;
@@ -146,7 +150,7 @@ function hoverHTML(t) {
   <div class="hc-body"><div class="hc-actions">
     <button class="rb primary" data-play="${t.id}" data-tip="${started(f) ? 'Reprendre' : 'Lecture'}" aria-label="Lecture" ${f ? '' : 'disabled'}>${I.play}</button>
     <button class="rb" data-mylist="${t.id}" data-tip="${t.myList ? 'Retirer de Ma liste' : 'Ajouter à Ma liste'}" aria-label="Ma liste">${t.myList ? I.check : I.add}</button>
-    <button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button>
+    ${t.mine === false ? '' : `<button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button>`}
     <button class="rb" data-info="${t.id}" data-tip="Plus d'infos" aria-label="Plus d'infos">${I.down}</button>
   </div><div class="meta">${meta.map(m => `<span>${m}</span>`).join('')}</div><div class="tags">${tags.map(x => `<span>${x}</span>`).join(dot)}</div></div>`;
 }
@@ -190,8 +194,8 @@ function detailHTML(t) {
       ${resume ? `<div class="dm-prog"><span><i style="width:${Math.round((f.t / (f.d || f.t * 2)) * 100)}%"></i></span>${f.d ? `${Math.round(f.t / 60)} sur ${Math.round(f.d / 60)} min` : ''}</div>` : ''}
       <div class="dm-actions"><button class="btn-play" data-play="${t.id}" ${f ? '' : 'disabled'}>${I.play}${resume ? 'Reprendre' : 'Lecture'}</button>
         <button class="rb" data-mylist="${t.id}" data-tip="${t.myList ? 'Retirer de Ma liste' : 'Ajouter à Ma liste'}" aria-label="Ma liste">${t.myList ? I.check : I.add}</button>
-        ${t.done ? '' : `<button class="rb" data-toggle="${t.id}" data-tip="${t.paused ? 'Reprendre le téléchargement' : 'Mettre le téléchargement en pause'}" aria-label="Pause ou reprise du téléchargement">${t.paused ? I.download : I.pause}</button>`}
-        <button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button></div></div></div>
+        ${t.done || t.mine === false ? '' : `<button class="rb" data-toggle="${t.id}" data-tip="${t.paused ? 'Reprendre le téléchargement' : 'Mettre le téléchargement en pause'}" aria-label="Pause ou reprise du téléchargement">${t.paused ? I.download : I.pause}</button>`}
+        ${t.mine === false ? '' : `<button class="rb" data-del="${t.id}" data-tip="Supprimer" aria-label="Supprimer">${I.trash}</button>`}</div></div></div>
     <div class="dm-body"><div class="dm-cols"><div><div class="meta">${meta.map(m => `<span>${m}</span>`).join('')}</div><p>${esc(t.overview || (t.ready ? 'Aucun résumé pour ce titre. Ajoute une clé TMDB dans les paramètres pour récupérer les affiches et les résumés.' : (WEB ? 'Le torrent cherche une source joignable depuis un navigateur. S\'il n\'en existe aucune, il ne démarrera pas sur ce site.' : 'Le torrent cherche ses sources. Dès qu\'il en trouve une, la lecture devient possible.')))}</p></div>
       <div class="facts"><div><span>Type : </span>${kindLabel(t)}</div>${t.genres?.length ? `<div><span>Genres : </span>${t.genres.map(esc).join(', ')}</div>` : ''}<div><span>État : </span><span data-live="${t.id}">${esc(status(t))}</span></div><div><span>Taille : </span>${t.size ? fmtSize(t.size) : 'inconnue'}</div></div></div>
       ${epsHTML}
@@ -342,3 +346,4 @@ setInterval(() => { if (!document.hidden) refresh(); }, 2500);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 await refresh(true);
 onRoute();
+initProfiles({ refresh, dialog, closeDialog });

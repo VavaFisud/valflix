@@ -279,19 +279,102 @@ async function serveVideo(req, res, id, idx, q) {
   res.on('close', () => p.kill('SIGKILL'));
 }
 
+// ───────────────────────── profils ─────────────────────────
+// Chaque profil a son lien privé (sa clé), sa progression de lecture et sa liste. Le premier profil est l'administrateur :
+// lui seul gère les profils, les réglages, et peut supprimer n'importe quel titre.
+const MAX_PROFILES = 12, AVATARS = 8;
+const newKey = () => crypto.randomBytes(18).toString('base64url');
+lib.profiles ||= {};
+if (!Object.values(lib.profiles).some(p => p.admin)) {
+  const id = 'p' + crypto.randomBytes(4).toString('hex');
+  lib.profiles = { [id]: { id, name: 'Moi', avatar: 0, admin: true, canAdd: true, key: lib.config.key || newKey(), createdAt: Date.now() }, ...lib.profiles };
+  delete lib.config.key;
+  // La progression et la liste d'avant les profils reviennent au premier profil.
+  for (const e of Object.values(lib.titles)) {
+    if (e.watch) (e.watchBy ||= {})[id] = e.watch;
+    if (e.myList) (e.listBy ||= {})[id] = true;
+    delete e.watch; delete e.myList;
+  }
+  try { fs.writeFileSync(LIB_FILE, JSON.stringify(lib)); } catch {}
+}
+const adminProfile = () => Object.values(lib.profiles).find(p => p.admin);
+const KEY = adminProfile().key;
+const safeEq = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const profileByKey = k => (k && Object.values(lib.profiles).find(p => safeEq(String(k), p.key))) || null;
+const pub = p => ({ id: p.id, name: p.name, avatar: p.avatar, admin: !!p.admin, canAdd: !!p.canAdd });
+const cleanName = v => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 20);
+const cookieOf = (req, name) => new RegExp('(?:^|;\\s*)' + name + '=([^;]+)').exec(req.headers.cookie || '')?.[1] || '';
+const cookieTail = req => `; Path=/; HttpOnly; SameSite=Lax${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`;
+const deny = (res, msg = 'Seul l\'administrateur peut faire ça.') => json(res, { error: msg }, 403);
+
+async function profilesApi(req, res, { M, id, c, boss, acct }) {
+  const readBody = async () => JSON.parse((await body(req, 4096)).toString() || '{}');
+  if (!id && M === 'POST') {
+    if (!boss) return deny(res);
+    if (Object.keys(lib.profiles).length >= MAX_PROFILES) return json(res, { error: `Pas plus de ${MAX_PROFILES} profils.` }, 400);
+    const j = await readBody(), name = cleanName(j.name);
+    if (!name) return json(res, { error: 'Donne un nom à ce profil.' }, 400);
+    const pid = 'p' + crypto.randomBytes(4).toString('hex');
+    lib.profiles[pid] = { id: pid, name, avatar: Math.abs(+j.avatar || 0) % AVATARS, admin: false, canAdd: j.canAdd !== false, key: newKey(), createdAt: Date.now() };
+    save();
+    return json(res, pub(lib.profiles[pid]));
+  }
+  const p = lib.profiles[id];
+  if (!p) return json(res, { error: 'profil inconnu' }, 404);
+  if (M === 'POST' && !c) { // modifier : l'administrateur, ou chacun pour son nom et sa couleur
+    if (!boss && acct.id !== p.id) return deny(res);
+    const j = await readBody();
+    if ('name' in j) { const name = cleanName(j.name); if (!name) return json(res, { error: 'Donne un nom à ce profil.' }, 400); p.name = name; }
+    if ('avatar' in j) p.avatar = Math.abs(+j.avatar || 0) % AVATARS;
+    if (boss && 'canAdd' in j && !p.admin) p.canAdd = !!j.canAdd;
+    save();
+    return json(res, pub(p));
+  }
+  if (!boss) return deny(res);
+  if (M === 'GET' && c === 'link') {
+    const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
+    const proto = req.headers['x-forwarded-proto'] || 'http';
+    return json(res, { link: `${proto}://${host}/?k=${p.key}`, local: /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) });
+  }
+  if (p.admin) return json(res, { error: 'Le profil administrateur ne peut être ni supprimé ni changé de lien.' }, 400);
+  if (M === 'POST' && c === 'renew') { p.key = newKey(); save(); return json(res, { ok: true }); }
+  if (M === 'DELETE') {
+    delete lib.profiles[id];
+    for (const e of Object.values(lib.titles)) { delete e.watchBy?.[id]; delete e.listBy?.[id]; }
+    save();
+    return json(res, { ok: true });
+  }
+  return json(res, { error: 'route inconnue' }, 404);
+}
+
 async function api(req, res, url) {
   const seg = url.pathname.split('/').filter(Boolean).slice(1); // sans "api"
   const q = url.searchParams, M = req.method;
   const [a, id, c, d, e2] = seg;
   const idx = +c;
+  // acct : le profil du lien utilisé ; me : le profil choisi (un administrateur peut passer sur un autre profil).
+  const { acct, me } = req, boss = !!acct.admin;
+  const view = e => ({ ...e, watch: e.watchBy?.[me.id] || {}, myList: !!e.listBy?.[me.id] });
+  const mine = e => boss || e.addedBy === me.id;
+  const sum = e => ({ ...summary(view(e)), mine: mine(e) });
 
   if (a === 'library' && M === 'GET') {
-    const titles = Object.values(lib.titles).map(summary).sort((x, y) => y.addedAt - x.addedAt);
+    const titles = Object.values(lib.titles).map(sum).sort((x, y) => y.addedAt - x.addedAt);
     for (const t of titles) if (t.ready && !t.paused && t.files[0] && !t.files[0].thumb) wantThumb(t.id, t.files[0].idx);
     const free = await freeBytes();
-    return json(res, { titles, ffmpeg: HAS_FFMPEG, tmdb: !!lib.config.tmdbKey, place: PLACE, free: isFinite(free) ? free : null, notice: notice && Date.now() - notice.at < 90000 ? notice : null });
+    return json(res, { titles, ffmpeg: HAS_FFMPEG, tmdb: !!lib.config.tmdbKey, place: PLACE, free: isFinite(free) ? free : null,
+      me: pub(me), boss, canAdd: boss || !!me.canAdd, profiles: boss ? Object.values(lib.profiles).map(pub) : [pub(me)], notice: notice && Date.now() - notice.at < 90000 ? notice : null });
+  }
+  if (a === 'profiles') return profilesApi(req, res, { M, id, c, boss, acct });
+  if (a === 'switch' && M === 'POST') {
+    if (!boss) return deny(res);
+    const j = JSON.parse((await body(req, 4096)).toString() || '{}');
+    if (!lib.profiles[j.id]) return json(res, { error: 'profil inconnu' }, 404);
+    res.setHeader('Set-Cookie', `vp=${j.id}; Max-Age=31536000${cookieTail(req)}`);
+    return json(res, pub(lib.profiles[j.id]));
   }
   if (a === 'torrents' && M === 'POST' && !id) {
+    if (!boss && !me.canAdd) return deny(res, 'Ton profil ne peut pas ajouter de titres.');
     const ct = req.headers['content-type'] || '';
     if (await freeBytes() < MIN_FREE) return json(res, { error: 'Le disque est presque plein. Supprime un titre avant d\'en ajouter un autre.' }, 507);
     let src;
@@ -299,9 +382,14 @@ async function api(req, res, url) {
       src = String(JSON.parse((await body(req, 1 << 20)).toString()).magnet || '').trim();
       if (!/^magnet:\?/i.test(src) && !/^[0-9a-f]{40}$/i.test(src)) return json(res, { error: 'Colle un lien magnet (il commence par « magnet:? ») ou dépose un fichier .torrent.' }, 400);
     } else src = await body(req, 12 << 20);
-    try { return json(res, { id: await addNew(src) }); } catch (err) { return json(res, { error: 'Torrent illisible : ' + err.message }, 400); }
+    try {
+      const t0 = Date.now(), nid = await addNew(src), en = lib.titles[nid];
+      if (en && !en.addedBy && en.addedAt >= t0) { en.addedBy = me.id; save(); }
+      return json(res, { id: nid });
+    } catch (err) { return json(res, { error: 'Torrent illisible : ' + err.message }, 400); }
   }
   if (a === 'config' && M === 'POST') {
+    if (!boss) return deny(res);
     const j = JSON.parse((await body(req, 1 << 16)).toString());
     lib.config.tmdbKey = String(j.tmdbKey || '').trim().slice(0, 80); save();
     if (lib.config.tmdbKey) for (const k of Object.keys(lib.titles)) fetchMeta(k, true).catch(() => {});
@@ -311,10 +399,11 @@ async function api(req, res, url) {
   const entry = lib.titles[id];
 
   if (a === 'torrents') {
+    if (M === 'POST' && c === 'mylist') { const L = (entry.listBy ||= {}); if (L[me.id]) delete L[me.id]; else L[me.id] = true; save(); return json(res, { myList: !!L[me.id] }); }
+    if (!mine(entry)) return deny(res, 'Seul l\'administrateur ou la personne qui a ajouté ce titre peut faire ça.');
     if (M === 'DELETE') { await removeTitle(id); return json(res, { ok: true }); }
     if (M === 'POST' && c === 'pause') { entry.paused = true; await stop(id); save(); return json(res, { ok: true }); }
     if (M === 'POST' && c === 'resume') { entry.paused = false; start(id); save(); return json(res, { ok: true }); }
-    if (M === 'POST' && c === 'mylist') { entry.myList = !entry.myList; save(); return json(res, { myList: entry.myList }); }
   }
   if (a === 'stream' || a === 'download') return serveStream(req, res, id, idx, a === 'download');
   if (a === 'video') return serveVideo(req, res, id, idx, q);
@@ -323,11 +412,11 @@ async function api(req, res, url) {
     const info = await probe(id, idx).catch(() => null);
     const ext = path.extname(entry.files[idx].name).toLowerCase();
     const direct = !HAS_FFMPEG || (DIRECT_EXT.has(ext) && (!info || ((!info.video || V_OK.has(info.video.codec)) && (!info.audio.length || A_OK.has(info.audio[0].codec)))));
-    const s = summary(entry); const pos = s.files.findIndex(f => f.idx === idx);
+    const s = sum(entry); const pos = s.files.findIndex(f => f.idx === idx);
     return json(res, {
       mode: direct ? 'direct' : 'convert', video: info?.video ? { width: info.video.width, height: info.video.height } : null, copy: !!(info?.video && COPY_OK.has(info.video.codec)), duration: info?.duration || 0,
       audio: (info?.audio || []).map(x => ({ n: x.n, label: [langName(x.lang) || 'Piste ' + (x.n + 1), x.title && x.title !== langName(x.lang) && x.title.length <= 24 ? x.title : '', x.channels > 2 ? x.channels === 6 ? '5.1' : x.channels + ' canaux' : ''].filter(Boolean).join(' · ') })),
-      subs: subList(entry, idx, info), title: s.name, kind: s.kind, file: s.files[pos] || null, next: s.kind === 'series' ? s.files[pos + 1] || null : null, episodes: s.kind === 'series' ? s.files : [], resume: entry.watch?.[idx]?.t || 0,
+      subs: subList(entry, idx, info), title: s.name, kind: s.kind, file: s.files[pos] || null, next: s.kind === 'series' ? s.files[pos + 1] || null : null, episodes: s.kind === 'series' ? s.files : [], resume: entry.watchBy?.[me.id]?.[idx]?.t || 0,
     });
   }
   if (a === 'keyframe') {
@@ -341,7 +430,7 @@ async function api(req, res, url) {
   }
   if (a === 'progress' && M === 'POST') {
     const j = JSON.parse((await body(req, 4096)).toString());
-    (entry.watch ||= {})[idx] = { t: Math.max(0, +j.t || 0), d: Math.max(0, +j.d || 0), at: Date.now() }; save();
+    ((entry.watchBy ||= {})[me.id] ||= {})[idx] = { t: Math.max(0, +j.t || 0), d: Math.max(0, +j.d || 0), at: Date.now() }; save();
     return json(res, { ok: true });
   }
   if (a === 'thumb') {
@@ -394,9 +483,6 @@ async function api(req, res, url) {
   json(res, { error: 'route inconnue' }, 404);
 }
 
-if (!lib.config.key) { lib.config.key = crypto.randomBytes(18).toString('base64url'); try { fs.writeFileSync(LIB_FILE, JSON.stringify(lib)); } catch {} }
-const KEY = lib.config.key;
-const sameKey = k => k.length === KEY.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(KEY));
 const isLocal = req => !req.headers['cf-connecting-ip'] && !req.headers['x-forwarded-for'] && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.host || '');
 
 const server = http.createServer(async (req, res) => {
@@ -409,11 +495,19 @@ const server = http.createServer(async (req, res) => {
       if (host !== req.headers.host && host !== req.headers['x-forwarded-host']) return json(res, { error: 'origine refusée' }, 403);
     }
     // Hors de cet ordinateur (tunnel, autre appareil du réseau) : il faut le lien privé, gardé ensuite dans un cookie.
+    // Chaque lien privé ouvre le profil auquel il appartient.
+    let acct;
     if (!isLocal(req)) {
-      const k = url.searchParams.get('k'), ck = /(?:^|;\s*)vk=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-      if (k && sameKey(k)) { res.writeHead(302, { 'Set-Cookie': `vk=${KEY}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`, Location: '/' }); return res.end(); }
-      if (!ck || !sameKey(ck)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Accès privé. Ouvre ton lien complet, celui qui finit par ?k=…'); }
-    } else if (url.pathname === '/api/key') return json(res, { key: KEY });
+      const byLink = profileByKey(url.searchParams.get('k'));
+      if (byLink) { res.writeHead(302, { 'Set-Cookie': [`vk=${byLink.key}; Max-Age=31536000${cookieTail(req)}`, `vp=; Max-Age=0${cookieTail(req)}`], Location: '/' }); return res.end(); }
+      acct = profileByKey(cookieOf(req, 'vk'));
+      if (!acct) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Accès privé. Ouvre ton lien complet, celui qui finit par ?k=…'); }
+    } else {
+      if (url.pathname === '/api/key') return json(res, { key: KEY });
+      acct = adminProfile(); // sur l'ordinateur lui-même : pas de lien à présenter
+    }
+    req.acct = acct;
+    req.me = (acct.admin && lib.profiles[cookieOf(req, 'vp')]) || acct;
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     let rel = decodeURIComponent(url.pathname);
     if (rel === '/' || !path.extname(rel)) rel = '/index.html';
