@@ -5,6 +5,7 @@ Bibliothèque de films et séries personnelle : on colle un lien magnet (ou on d
 ## Deux versions
 
 - **Site web** : https://vavafisud.github.io/valflix/ — rien à installer, tout tourne dans l'onglet du navigateur. Un navigateur ne peut joindre que les sources WebTorrent (WebRTC) et les sources web : un torrent classique qui n'en a aucune ne démarre pas. Pas de conversion vidéo : les .mp4 et .webm se lisent, les autres formats dépendent du navigateur. Bibliothèque et fichiers restent dans le navigateur de l'appareil.
+- **Serveur** : la même chose que la version ordinateur, installée sur une machine toujours allumée (un VPS). Lit tous les torrents, depuis n'importe quel appareil, par un lien privé. Voir « Installer sur un serveur » plus bas.
 - **Ordinateur** (ci-dessous) : un petit serveur sur la machine. Il lit tous les torrents et tous les formats (.mkv, pistes audio, sous-titres intégrés).
 
 Le site est le dossier `public/`, mis en ligne par GitHub Pages à chaque modification.
@@ -45,3 +46,17 @@ Facultatif : une clé gratuite de themoviedb.org, à coller dans le menu du prof
 ## Raccourcis du lecteur
 
 Espace ou K : pause · ← → : 10 secondes · ↑ ↓ : volume · M : muet · F : plein écran · C : sous-titres · Échap : retour
+
+## Installer sur un serveur
+
+Sur une machine Linux avec ffmpeg : Node 22 ou plus récent, `npm ci --omit=dev`, puis `node server.js` derrière un serveur web en HTTPS (Caddy : `reverse_proxy 127.0.0.1:PORT`). Tout appareil qui ne vient pas de la machine elle-même doit ouvrir une première fois le lien privé `https://ton-adresse/?k=CLÉ` ; la clé est dans `library.json` (champ `config.key`) du dossier de données.
+
+Réglages (variables d'environnement, toutes facultatives) :
+
+| Variable | Rôle |
+|---|---|
+| `PORT`, `HOST` | port et adresse d'écoute (8765, 127.0.0.1) |
+| `VALFLIX_DATA` | dossier des films, sous-titres et de la bibliothèque |
+| `VALFLIX_PLACE` | mot affiché à la place de « cet ordinateur », par exemple `ton serveur` |
+| `VALFLIX_MIN_FREE_GB` | place à garder libre sur le disque (3 Go) : au-delà, les nouveaux torrents sont refusés |
+| `VALFLIX_UPLOAD_KBPS` | plafond d'envoi vers les autres, en ko/s (sans plafond par défaut) |

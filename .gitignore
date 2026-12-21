@@ -1,3 +1,6 @@
 node_modules/
 data/
 .DS_Store
+
+# lien privé (contient la clé d'accès)
+Ouvrir VALFLIX en ligne.html
